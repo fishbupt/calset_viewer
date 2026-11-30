@@ -22,7 +22,7 @@ import struct
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 FILETIME_EPOCH = dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)
@@ -408,6 +408,17 @@ ERROR_TERM_PORTS = re.compile(r"[A-Za-z]+\(([1-9]\d*),([1-9]\d*)\)")
 DIRECTIVITY_KEY_TEXT = "Directivity(".encode("utf-16le")
 
 
+def required_error_term_names(ports: Iterable[int | str]) -> set[str]:
+    ports = tuple(ports)
+    return {
+        f"{name}({port},{port})" for port in ports for name in REFLECTION_TERM_NAMES
+    } | {
+        f"{name}({receiver},{source})"
+        for receiver in ports for source in ports if receiver != source
+        for name in ("LoadMatch", "TransmissionTracking")
+    }
+
+
 def find_and_parse_named_error_terms(data: bytes, start_offset: int) -> List[ComplexTrace]:
     """Read named error terms, including the one-port AFR records without a count."""
     uncounted = []
@@ -442,16 +453,12 @@ def find_and_parse_named_error_terms(data: bytes, start_offset: int) -> List[Com
         if len(names) != count or any(pair is None for pair in pairs):
             continue
         ports = {port for pair in pairs for port in pair.groups()}
-        transmission_names = TRANSMISSION_TERM_NAMES
-        if len(ports) == 4 and count == 36:
-            transmission_names = ("LoadMatch", "TransmissionTracking")
-        expected = {
-            f"{name}({port},{port})" for port in ports for name in REFLECTION_TERM_NAMES
-        } | {
-            f"{name}({receiver},{source})"
-            for receiver in ports for source in ports if receiver != source
-            for name in transmission_names
-        }
+        expected = required_error_term_names(ports)
+        if count != 36 or len(ports) != 4:
+            expected.update(
+                f"CrossTalk({receiver},{source})"
+                for receiver in ports for source in ports if receiver != source
+            )
         point_count = len(traces[0].points)
         if (
             names == expected

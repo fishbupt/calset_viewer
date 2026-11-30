@@ -21,6 +21,7 @@ from parse_pna_cal import (
     ParsedCalFile,
     load_matrix_error_term_names,
     parse_cal_file,
+    required_error_term_names,
 )
 
 
@@ -234,14 +235,28 @@ def fixture_calibration_ports(parsed: ParsedCalFile) -> list[tuple[int, complex 
             raise ValueError("夹具去嵌支持 1、2 或 4 个校准端口。")
         return [(port, complex(*z0)) for port, z0 in zip(ports, impedances)]
 
-    if len(parsed.named_error_terms) == len(REFLECTION_TERM_NAMES):
-        names = {trace.key for trace in parsed.named_error_terms}
-        match = ERROR_TERM_PORTS.fullmatch(parsed.named_error_terms[0].key)
-        if match is not None:
-            port = int(match[1])
-            if names == {f"{name}({port},{port})" for name in REFLECTION_TERM_NAMES}:
-                return [(port, None)]
-    raise ValueError("需要具名单端口校准，或带端口及参考阻抗的两端口或四端口 CalSet。")
+    if not parsed.named_error_terms:
+        if parsed.error_term_set is not None:
+            matrix = parsed.error_term_set
+            raise ValueError(
+                f"已读取 {len(matrix.port_ids)} 端口、{len(matrix.error_terms)} 行的误差矩阵"
+                f"（版本 {matrix.ver_a}.{matrix.ver_b}），但未能重建具名误差项。"
+            )
+        raise ValueError("CalSet 缺少可用于去嵌的误差项。")
+
+    names = {trace.key for trace in parsed.named_error_terms}
+    ports = set()
+    for name in names:
+        match = ERROR_TERM_PORTS.fullmatch(name)
+        if match is None:
+            raise ValueError(f"无法识别具名误差项 {name} 的校准端口。")
+        ports.update(map(int, match.groups()))
+    if len(ports) not in (1, 2, 4):
+        raise ValueError("夹具去嵌支持 1、2 或 4 个校准端口。")
+    missing = required_error_term_names(ports) - names
+    if missing:
+        raise ValueError(f"CalSet 缺少误差项 {min(missing)}。")
+    return [(port, None) for port in sorted(ports)]
 
 
 def terminated_fixture(
@@ -277,7 +292,7 @@ def deembed_calset(
                 reference_impedance is None or not math.isfinite(reference_impedance)
                 or reference_impedance <= 0
             ):
-                raise ValueError("请输入单端口 CalSet 的参考阻抗。")
+                raise ValueError(f"请输入校准端口 {port} 的参考阻抗。")
             z0 = complex(reference_impedance)
         ports[port] = z0
 
@@ -287,11 +302,14 @@ def deembed_calset(
         (trace.frequencies_hz for trace in original if trace.frequencies_hz is not None), None,
     )
     frequency_source = "calset"
-    if frequencies is None and use_fixture_frequency_axis and len(ports) == 1:
-        frequencies = fixtures[next(iter(ports))].frequencies_hz
+    if frequencies is None and use_fixture_frequency_axis:
+        frequencies = next(iter(fixtures.values())).frequencies_hz
+        for port, fixture in fixtures.items():
+            if fixture.frequencies_hz != frequencies:
+                raise ValueError(f"端口 {port} 的夹具频率轴与其他夹具不一致。")
         frequency_source = "fixture"
     if not frequencies or any(not math.isfinite(hz) or hz < 0 for hz in frequencies):
-        raise ValueError("CalSet 缺少有效频率轴。若为单端口，请先核对 CalSet 与夹具的频点及顺序。")
+        raise ValueError("CalSet 缺少有效频率轴。请先核对 CalSet 与夹具的频点及顺序。")
 
     for trace in original:
         if len(trace.points) != len(frequencies) or trace.frequencies_hz not in (None, frequencies):

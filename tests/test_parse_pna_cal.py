@@ -10,6 +10,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
+from calset_operations import (
+    THRU,
+    Fixture,
+    deembed_calset,
+    fixture_calibration_ports,
+    read_calset_document,
+)
 from parse_pna_cal import (
     BinaryReader,
     ParsedCalFile,
@@ -318,7 +325,7 @@ class CalRecordLayoutTests(unittest.TestCase):
             inspect_error_terms(data)
         self.assertIn("Normal import: 0 matrix terms, 12 named terms", output.getvalue())
 
-    def test_reads_complete_four_port_named_error_tables_for_comparison(self):
+    def test_imports_and_deembeds_complete_four_port_named_error_tables(self):
         header = (
             encode_cstringw("PNA Cal File")
             + struct.pack("<III", 1, 3, 1)
@@ -326,24 +333,48 @@ class CalRecordLayoutTests(unittest.TestCase):
             + struct.pack("<IIIIIHII", 0, 0, 0x3C, 2, 1, 15, 0, 0)
         )
         ports = (1, 2, 3, 4)
+        axis = (1e9, 2e9)
+        path = Path("four-port.cal")
+        thru_a = Fixture(Path("fixture-a.s2p"), axis, 50.0, (THRU,) * 2, False)
+        thru_b = Fixture(Path("fixture-b.s2p"), axis, 50.0, (THRU,) * 2, False)
+        other_axis = Fixture(Path("other.s2p"), (1e9, 3e9), 50.0, (THRU,) * 2, False)
         reflection = [
             f"{name}({port},{port})" for name in ("Directivity", "SourceMatch", "ReflectionTracking")
             for port in ports
         ]
-        for names, count in ((("LoadMatch", "TransmissionTracking"), 36),
-                             (("CrossTalk", "LoadMatch", "TransmissionTracking"), 48)):
-            with self.subTest(count=count):
+        for names, count, save_axis in ((("LoadMatch", "TransmissionTracking"), 36, True),
+                                       (("CrossTalk", "LoadMatch", "TransmissionTracking"), 48, False)):
+            with self.subTest(count=count, save_axis=save_axis):
                 keys = sorted(reflection + [
                     f"{name}({receiver},{source})" for name in names
                     for receiver in ports for source in ports if receiver != source
                 ])
                 data = header + struct.pack("<I", count) + b"".join(
-                    self.complex_trace(key, index, (1e9, 2e9), save_axis=False)
+                    self.complex_trace(key, index, axis, save_axis=save_axis)
                     for index, key in enumerate(keys)
                 )
-                parsed = parse_cal_file(data)
+                parsed = read_calset_document(path, data)
                 self.assertEqual([trace.key for trace in parsed.named_error_terms], keys)
                 self.assertIsNone(parsed.error_term_set)
+                self.assertEqual(fixture_calibration_ports(parsed), [(port, None) for port in ports])
+                with self.assertRaisesRegex(ValueError, "参考阻抗"):
+                    deembed_calset(parsed, path, {1: thru_a}, use_fixture_frequency_axis=True)
+                if not save_axis:
+                    with self.assertRaisesRegex(ValueError, "频率轴"):
+                        deembed_calset(parsed, path, {1: thru_a}, reference_impedance=50)
+                    with self.assertRaisesRegex(ValueError, "端口 3.*频率轴"):
+                        deembed_calset(
+                            parsed, path, {1: thru_a, 3: other_axis},
+                            reference_impedance=50, use_fixture_frequency_axis=True,
+                        )
+                result = deembed_calset(
+                    parsed, path, {1: thru_a, 3: thru_b} if save_axis else {3: thru_b},
+                    reference_impedance=50, use_fixture_frequency_axis=not save_axis,
+                )
+                self.assertEqual(result["frequencies_hz"], axis)
+                self.assertEqual(result["provenance"]["frequency_axis"], "calset" if save_axis else "fixture")
+                self.assertEqual(result["ports"], [{"id": port, "z0_ohm": [50.0, 0.0]} for port in ports])
+                self.assertEqual(result["terms"], {trace.key: trace.points for trace in parsed.named_error_terms})
 
     @staticmethod
     def complex_trace(key, value, frequencies, *, save_axis=True):

@@ -325,10 +325,10 @@ class FixtureDialog(QDialog):
             self.inputs[port] = (filename, direction)
         if needs_impedance:
             self.impedance_input = QLineEdit(self)
-            self.impedance_input.setPlaceholderText("填写校准时使用的参考阻抗，例如 50")
-            layout.addRow("CalSet 参考阻抗 (Ω)", self.impedance_input)
+            self.impedance_input.setPlaceholderText("填写缺失端口共同使用的校准参考阻抗，例如 50")
+            layout.addRow("缺失端口的参考阻抗 (Ω)", self.impedance_input)
         if needs_frequency_axis:
-            self.use_fixture_axis.setToolTip("结果将采用夹具文件的频率轴。")
+            self.use_fixture_axis.setToolTip("结果将采用夹具频率轴。所选夹具须使用相同的频点及顺序。")
             layout.addRow("CalSet 频率轴缺失", self.use_fixture_axis)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
