@@ -35,6 +35,66 @@ from parse_pna_cal import (
 
 
 class CalRecordLayoutTests(unittest.TestCase):
+    def test_power_tables_and_distinct_frequency_ranges(self):
+        header = (encode_cstringw('PNA Cal File') + struct.pack('<III', 1, 3, 1)
+                  + encode_cstringw('SMC') + UUID(int=1).bytes_le
+                  + struct.pack('<IIIIIHII', 0, 0, 0x3C, 2, 1, 15, 0, 0))
+
+        def trace(name, low, high, with_range=True):
+            raw = bytearray(self.complex_trace(name, 1, range(3), save_axis=False))
+            if with_range:
+                size_offset = len(encode_cstringw(name)) + 2
+                size, = struct.unpack_from('<I', raw, size_offset)
+                struct.pack_into('<I', raw, size_offset, size + 23)
+                raw[-6:] = bytes.fromhex('01 00 01 00 00 00 01 00') + struct.pack('<ddIB', low, high, 3, 0)
+            return bytes(raw)
+
+        standard = ['CrossTalk(1,2)', 'CrossTalk(2,1)', 'Directivity(1,1)',
+                    'Directivity(2,2)', 'LoadMatch(1,2)', 'LoadMatch(2,1)',
+                    'ReflectionTracking(1,1)', 'ReflectionTracking(2,2)',
+                    'SourceMatch(1,1)', 'SourceMatch(2,2)',
+                    'TransmissionTracking(1,2)', 'TransmissionTracking(2,1)']
+        powers = ['Response Tracking_Input(1)', 'Response Tracking_Output(1)',
+                  'ResponseTracking(a1)', 'ResponseTracking(a2)',
+                  'ResponseTracking(b1)', 'ResponseTracking(b2)',
+                  'SourcePowerCorrection(1)', 'SourcePowerCorrection(2)']
+        names = standard + powers
+        data = header + struct.pack('<I', len(names))
+        for index, name in enumerate(names):
+            data += trace(name, 6e9 if index % 2 == 0 else 1e8,
+                          6.3e9 if index % 2 == 0 else 4e8)
+        data += struct.pack('<I', 3)
+        data += trace('FIN_Directivity(1,1)', 6e9, 6.3e9)
+        data += trace('FOUT_ResponseTracking(R1)', 1e8, 4e8)
+        data += trace('TotalSourcePowerCorrection(1)', 0, 0, False)
+
+        parsed = parse_cal_file(data)
+        self.assertEqual([t.key for t in parsed.named_error_terms], standard)
+        self.assertEqual([t.key for t in parsed.power_error_terms], powers)
+        self.assertEqual(len(parsed.power_measurements), 3)
+        self.assertEqual(parsed.power_measurements[0].frequency_range_hz, (6e9, 6.3e9))
+        self.assertEqual(parsed.power_measurements[1].frequency_range_hz, (1e8, 4e8))
+        self.assertIsNone(parsed.power_measurements[-1].frequency_range_hz)
+        self.assertIsNone(parsed.power_error_terms[0].frequencies_hz)
+        with TemporaryDirectory() as directory:
+            export_results(parsed, Path(directory))
+            self.assertTrue((Path(directory) / 'power_error_terms.csv').exists())
+            self.assertTrue((Path(directory) / 'power_measurements.csv').exists())
+
+    def test_matrix_file_power_table_and_power_adapter(self):
+        header = (encode_cstringw('PNA Cal File') + struct.pack('<III', 1, 3, 1)
+                  + encode_cstringw('Power') + UUID(int=1).bytes_le
+                  + struct.pack('<IIIIIHII', 0, 0, 0x3C, 2, 1, 15, 0, 0))
+        data = header + struct.pack('<I', 2)
+        data += self.complex_trace('SourcePowerCorrection(1)', 1, range(3), save_axis=False)
+        data += self.complex_trace('SourcePowerCorrection(2)', 2, range(3), save_axis=False)
+        data += struct.pack('<I', 2)
+        data += self.complex_trace('PowerAdapter:Directivity(1,1)', 3, range(3), save_axis=False)
+        data += self.complex_trace('SA_0(1,1)', 4, range(3), save_axis=False)
+        parsed = parse_cal_file(data)
+        self.assertEqual(len(parsed.power_error_terms), 2)
+        self.assertEqual([t.key for t in parsed.power_measurements],
+                         ['PowerAdapter:Directivity(1,1)', 'SA_0(1,1)'])
     def test_file_header_reads_records_before_schemas(self):
         names = ["CalSet_DIQ_DIQ_001", "CalSet_DIQ_DIQ_002", "CalSet_DIQ_DIQ_003"]
         for count, schema_offset in [(1, 0x7A), (3, 0x102)]:

@@ -128,6 +128,7 @@ class ComplexTrace:
     dim_count: int
     points: List[Tuple[float, float]]
     frequencies_hz: Optional[Tuple[float, ...]] = None
+    frequency_range_hz: Optional[Tuple[float, float]] = None
 
 
 @dataclass
@@ -211,6 +212,8 @@ class ParsedCalFile:
     mapped_measurement_groups: List[MappedMeasurementGroup] = field(default_factory=list)
     named_error_terms: List[ComplexTrace] = field(default_factory=list)
     reconstructed_error_terms: List[ComplexTrace] = field(default_factory=list)
+    power_error_terms: List[ComplexTrace] = field(default_factory=list)
+    power_measurements: List[ComplexTrace] = field(default_factory=list)
 
 
 def read_complex_float_trace(r: BinaryReader, key: str) -> ComplexTrace:
@@ -253,7 +256,16 @@ def read_complex_float_trace(r: BinaryReader, key: str) -> ComplexTrace:
         raise EOFError(f"Trace '{key}' extends beyond EOF at 0x{outer_end:X}")
 
     frequencies_hz = None
+    frequency_range_hz = None
     inner_end = inner_start + inner_size
+    # Observed SMC records store bounds and point count, but no explicit
+    # frequency vector. Do not assume a linear sweep for other CalSets.
+    if outer_end - inner_end == 29:
+        tail = r.data[inner_end:outer_end]
+        if tail[:8] == bytes.fromhex('01 00 01 00 00 00 01 00') and tail[28] == 0:
+            start, stop, count = struct.unpack_from('<ddI', tail, 8)
+            if count == num_points and math.isfinite(start) and math.isfinite(stop) and 0 <= start <= stop:
+                frequency_range_hz = (start, stop)
     axis_size = num_points * 8
     axis_start = inner_end + TRACE_FREQUENCY_HEADER.size
     if num_points and r.pos <= inner_end and outer_end == axis_start + axis_size:
@@ -269,6 +281,7 @@ def read_complex_float_trace(r: BinaryReader, key: str) -> ComplexTrace:
         dim_count=dim_count,
         points=points,
         frequencies_hz=frequencies_hz,
+        frequency_range_hz=frequency_range_hz,
     )
 
 
@@ -417,6 +430,52 @@ def required_error_term_names(ports: Iterable[int | str]) -> set[str]:
         for receiver in ports for source in ports if receiver != source
         for name in ("LoadMatch", "TransmissionTracking")
     }
+
+
+def find_counted_trace_table(data: bytes, start_offset: int, first_key: str) -> List[ComplexTrace]:
+    """Find a complete counted table whose first key is explicitly identified."""
+    marker = encode_cstringw(first_key)
+    pos = start_offset
+    while True:
+        pos = data.find(marker, pos)
+        if pos < 0:
+            return []
+        if pos >= 4:
+            count, = struct.unpack_from('<I', data, pos - 4)
+            if 1 <= count <= 4096:
+                reader = BinaryReader(data, pos - 4)
+                try:
+                    traces = parse_trace_map(reader)
+                    if (len({trace.key for trace in traces}) == count
+                            and all(trace.points and trace.dim_count == 1 for trace in traces)):
+                        return traces
+                except (ValueError, EOFError, struct.error, UnicodeError):
+                    pass
+        pos += 1
+
+
+def find_power_calibration_tables(data: bytes, start_offset: int) -> tuple[List[ComplexTrace], List[ComplexTrace], List[ComplexTrace]]:
+    """Read observed SMC named terms and separate power calibration tables."""
+    named = find_counted_trace_table(data, start_offset, 'CrossTalk(1,2)')
+    keys = {t.key for t in named}
+    # Require the complete measured SMC signature, not merely a trace named CrossTalk.
+    if not (required_error_term_names((1, 2)) <= keys and
+            {'CrossTalk(1,2)', 'CrossTalk(2,1)', 'ResponseTracking(a1)',
+             'ResponseTracking(a2)', 'SourcePowerCorrection(1)',
+             'SourcePowerCorrection(2)'} <= keys):
+        named = []
+    standard = [t for t in named if ERROR_TERM_PORTS.fullmatch(t.key)]
+    power = [t for t in named if not ERROR_TERM_PORTS.fullmatch(t.key)]
+    if not power:
+        source_table = find_counted_trace_table(data, start_offset, 'SourcePowerCorrection(1)')
+        if source_table and all(re.fullmatch(r'SourcePowerCorrection\([1-9]\d*\)', t.key) for t in source_table):
+            power = source_table
+    auxiliary = find_counted_trace_table(data, start_offset, 'FIN_Directivity(1,1)')
+    if not auxiliary:
+        auxiliary = find_counted_trace_table(data, start_offset, 'PowerAdapter:Directivity(1,1)')
+    if auxiliary and not any(t.key.startswith(('FIN_', 'FOUT_', 'PowerAdapter:')) for t in auxiliary):
+        auxiliary = []
+    return standard, power, auxiliary
 
 
 def find_and_parse_named_error_terms(data: bytes, start_offset: int) -> List[ComplexTrace]:
@@ -832,9 +891,12 @@ def parse_cal_file(data: bytes) -> ParsedCalFile:
     error_term_set = find_and_parse_section7_error_terms(data, sec7_start)
     named_error_terms = []
     reconstructed_error_terms = []
+    power_error_terms = []
+    power_measurements = []
     if not mapped_groups and len(header.calset_records) == 1:
+        smc_terms, power_error_terms, power_measurements = find_power_calibration_tables(data, saved_pos)
         if error_term_set is None:
-            named_error_terms = find_and_parse_named_error_terms(data, saved_pos)
+            named_error_terms = smc_terms or find_and_parse_named_error_terms(data, saved_pos)
         elif (
             len(error_term_set.port_ids) in (2, 4)
             and len(set(error_term_set.port_ids)) == len(error_term_set.port_ids)
@@ -866,6 +928,8 @@ def parse_cal_file(data: bytes) -> ParsedCalFile:
         mapped_measurement_groups=mapped_groups,
         named_error_terms=named_error_terms,
         reconstructed_error_terms=reconstructed_error_terms,
+        power_error_terms=power_error_terms,
+        power_measurements=power_measurements,
     )
 
 
@@ -982,6 +1046,8 @@ def export_results(parsed: ParsedCalFile, out_dir: Path) -> None:
             "mapped_measurements": len(parsed.mapped_measurements),
             "error_terms": matrix_term_count + named_error_term_count,
             "freq_points": len(parsed.error_term_set.freqs_ghz) if parsed.error_term_set else 0,
+            "power_error_terms": len(parsed.power_error_terms),
+            "power_measurements": len(parsed.power_measurements),
         },
     }
     if parsed.mapped_measurement_groups:
@@ -1023,6 +1089,8 @@ def export_results(parsed: ParsedCalFile, out_dir: Path) -> None:
         ("mapped_measurements.csv", "trace_key", [(g.calset.name, g.traces) for g in groups]),
         ("diq_error_terms.csv", "error_term", [(g.calset.name, g.error_terms) for g in groups]),
         ("named_error_terms.csv", "error_term", [(parsed.header.calset_name, parsed.named_error_terms)]),
+        ("power_error_terms.csv", "error_term", [(parsed.header.calset_name, parsed.power_error_terms)]),
+        ("power_measurements.csv", "trace_key", [(parsed.header.calset_name, parsed.power_measurements)]),
         (
             "reconstructed_error_terms.csv",
             "error_term",
@@ -1033,13 +1101,15 @@ def export_results(parsed: ParsedCalFile, out_dir: Path) -> None:
             continue
         with (out_dir / filename).open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["calset_name", key_header, "point_index", "freq_hz", "real", "imag"])
+            writer.writerow(["calset_name", key_header, "point_index", "freq_hz", "real", "imag", "range_start_hz", "range_stop_hz"])
             for calset_name, traces in traces_by_calset:
                 for trace in traces:
                     for i, (re_v, im_v) in enumerate(trace.points):
                         frequency = "" if trace.frequencies_hz is None else trace.frequencies_hz[i]
+                        bounds = trace.frequency_range_hz or ("", "")
                         writer.writerow([
                             calset_name, trace.key, i, frequency, f"{re_v:.9g}", f"{im_v:.9g}",
+                            *bounds,
                         ])
 
     if parsed.error_term_set:

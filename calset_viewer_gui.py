@@ -1026,6 +1026,14 @@ class CalSetViewerWindow(QMainWindow):
             self._add_trace_nodes(sec4, p.mapped_measurements)
             sec4.setExpanded(bool(p.mapped_measurements))
 
+        if p.power_error_terms:
+            node = QTreeWidgetItem(self.tree, [f"功率校准误差项 ({len(p.power_error_terms)})"])
+            self._add_trace_nodes(node, p.power_error_terms, source="power_error")
+            node.setExpanded(True)
+        if p.power_measurements:
+            node = QTreeWidgetItem(self.tree, [f"功率校准与中间数据 ({len(p.power_measurements)})"])
+            self._add_trace_nodes(node, p.power_measurements, source="power_measurement")
+
         named_term_count = sum(len(group.error_terms) for group in p.mapped_measurement_groups)
         if named_term_count:
             named_terms = QTreeWidgetItem(self.tree, [f"误差项 ({named_term_count})"])
@@ -1235,6 +1243,8 @@ class CalSetViewerWindow(QMainWindow):
                 "mapped": "Section 4 | 映射标准件测量",
                 "diq_error": "DIQ | 误差项",
                 "named_error": "具名误差项",
+                "power_error": "功率校准误差项",
+                "power_measurement": "功率校准与中间数据",
                 "reconstructed_error": "误差项（去嵌）" if p.header.magic == DERIVED_FORMAT else "误差项（重建）",
             }[source]
             group_index = meta.get("group_index")
@@ -1245,6 +1255,12 @@ class CalSetViewerWindow(QMainWindow):
                 group_name = group.calset.name
             elif source == "named_error":
                 traces = p.named_error_terms
+                group_name = p.header.calset_name
+            elif source == "power_error":
+                traces = p.power_error_terms
+                group_name = p.header.calset_name
+            elif source == "power_measurement":
+                traces = p.power_measurements
                 group_name = p.header.calset_name
             elif source == "reconstructed_error":
                 traces = p.reconstructed_error_terms
@@ -1268,14 +1284,19 @@ class CalSetViewerWindow(QMainWindow):
                     freqs = [frequency / 1e9 for frequency in tr.frequencies_hz]
                 elif (
                     group_index is None
+                    and source not in ("power_error", "power_measurement")
                     and p.error_term_set
                     and len(p.error_term_set.freqs_ghz) == len(tr.points)
                 ):
                     freqs = p.error_term_set.freqs_ghz
                 data_type = "ComplexFloat32" if tr.elem_type == 3 else "ComplexFloat64"
+                range_info = ""
+                if tr.frequencies_hz is None and tr.frequency_range_hz is not None:
+                    lo, hi = tr.frequency_range_hz
+                    range_info = f" | 起止频率 {lo:g}–{hi:g} Hz，逐点频率未确认"
                 self._show_complex_series(
                     title=f"{group_name} | {tr.key}" if group_name else tr.key,
-                    dtype_label=f"{section_label} | {data_type}",
+                    dtype_label=f"{section_label} | {data_type}{range_info}",
                     points=tr.points,
                     freqs_ghz=freqs,
                 )
