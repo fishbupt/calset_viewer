@@ -504,6 +504,42 @@ class CalRecordLayoutTests(unittest.TestCase):
             {"port": 1, "connector": "3.5 mm female", "cal_kit": "Legacy kit"},
         ])
 
+    def test_power_calibrated_matrix_reconstructs_nonunity_a(self):
+        header = (
+            encode_cstringw("PNA Cal File") + struct.pack("<III", 1, 3, 1)
+            + encode_cstringw("Power") + UUID(int=1).bytes_le
+            + struct.pack("<IIIIIHII", 0, 0, 0x3C, 2, 1, 15, 0, 0)
+        )
+        power = struct.pack("<I", 2) + b"".join(
+            self.complex_trace(f"SourcePowerCorrection({port})", 1, range(2), save_axis=False)
+            for port in (1, 2)
+        )
+        coefficients = [2, 2j, 0.9375j, 0.25 + 0.5j, 0.5, -1,
+                        -0.25j, -0.5j, 2, 4, 1, 1j]
+
+        def make_matrix(words, a=2):
+            values = [a, *coefficients[1:]]
+            return (
+                struct.pack("<8I", 0, 1006, 1, 1, 2, 1, 2, 2)
+                + struct.pack("<dd", 50.0, 0.0) * 2
+                + struct.pack("<I2d", 2, 0.01, 0.02)
+                + struct.pack("<5I", *words, 12, 2)
+                + b"".join(struct.pack("<dd", value.real, value.imag) * 2 for value in values)
+            )
+
+        parsed = parse_cal_file(header + power + make_matrix((1, 3, 0)))
+        self.assertEqual(parsed.error_term_set.layout_words, (1, 3, 0))
+        terms = {trace.key: trace for trace in parsed.reconstructed_error_terms}
+        self.assertEqual(len(terms), 10)
+        self.assertEqual(terms["Directivity(1,1)"].points, [(0.0, 0.125)] * 2)
+        self.assertEqual(terms["SourceMatch(1,1)"].points, [(0.25, 0.0)] * 2)
+        self.assertEqual(terms["ReflectionTracking(1,1)"].points, [(0.0, 0.5)] * 2)
+        self.assertEqual(terms["TransmissionTracking(2,1)"].points, [(0.0, 0.25)] * 2)
+        self.assertEqual(len(parsed.power_error_terms), 2)
+        self.assertFalse(parse_cal_file(header + power + make_matrix((1, 2, 0))).reconstructed_error_terms)
+        self.assertFalse(parse_cal_file(header + make_matrix((1, 3, 0))).reconstructed_error_terms)
+        self.assertFalse(parse_cal_file(header + power + make_matrix((1, 3, 0), a=0)).reconstructed_error_terms)
+
     def test_two_port_matrix_reconstructs_named_terms_without_z0_prefix(self):
         header = (
             encode_cstringw("PNA Cal File")

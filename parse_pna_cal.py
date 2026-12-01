@@ -195,6 +195,7 @@ class ErrorTermSet:
     error_terms: List[List[Tuple[float, float]]]
     term_names: Dict[int, str] = field(default_factory=dict)
     data_bounds: Optional[Tuple[int, int]] = None
+    layout_words: Tuple[int, int, int] = (0, 0, 0)
 
     def term_label(self, index: int) -> str:
         return self.term_names.get(index, f"Term {index}")
@@ -771,7 +772,7 @@ def parse_section7_error_terms_at(data: bytes, offset: int) -> ErrorTermSet:
             if not (1 <= num_freqs <= 200001):
                 raise ValueError(f"Implausible num_freqs={num_freqs}")
             freqs_ghz = list(r.unpack(f"<{num_freqs}d"))
-            _unk1, _unk2, _unk3 = r.unpack("<III")
+            layout_words = r.unpack("<III")
             num_terms, num_pts = r.unpack("<II")
             if num_pts != num_freqs:
                 raise ValueError(
@@ -804,6 +805,7 @@ def parse_section7_error_terms_at(data: bytes, offset: int) -> ErrorTermSet:
         freqs_ghz=freqs_ghz,
         error_terms=error_terms,
         data_bounds=(matrix_start, r.pos),
+        layout_words=layout_words,
     )
 
 
@@ -924,9 +926,23 @@ def parse_cal_file(data: bytes) -> ParsedCalFile:
             len(error_term_set.port_ids) in (2, 4)
             and len(set(error_term_set.port_ids)) == len(error_term_set.port_ids)
             and len(error_term_set.error_terms) == 6 * len(error_term_set.port_ids)
-            and all(point == (1.0, 0.0) for point in error_term_set.error_terms[0])
+            and (
+                all(point == (1.0, 0.0) for point in error_term_set.error_terms[0])
+                or (
+                    len(error_term_set.port_ids) == 2
+                    and error_term_set.layout_words == (1, 3, 0)
+                    and {"SourcePowerCorrection(1)", "SourcePowerCorrection(2)"}
+                    <= {trace.key for trace in power_error_terms}
+                    and all(
+                        math.isfinite(real) and math.isfinite(imag) and (real != 0 or imag != 0)
+                        for row in (error_term_set.error_terms[0], error_term_set.error_terms[1],
+                                    error_term_set.error_terms[8], error_term_set.error_terms[9])
+                        for real, imag in row
+                    )
+                )
+            )
         ):
-            # The verified grouped layout stores A for the first port as unity.
+            # Power-calibrated two-port files can have a non-unity A block.
             terms, _ = reconstruct_grouped_matrix_terms(error_term_set)
             frequencies_hz = tuple(f * 1e9 for f in error_term_set.freqs_ghz)
             reconstructed_error_terms = [
