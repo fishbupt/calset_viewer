@@ -35,6 +35,33 @@ from parse_pna_cal import (
 
 
 class CalRecordLayoutTests(unittest.TestCase):
+    def test_header_followed_directly_by_stimulus(self):
+        name = 'CALSET_1019_1130'
+        guid = UUID('173f7bc3-a655-40cc-8f92-412d36a13778')
+        header = (encode_cstringw('PNA Cal File') + struct.pack('<III', 1, 3, 1)
+                  + encode_cstringw(name) + guid.bytes_le
+                  + struct.pack('<IIIIIH', 0x01dd5f7a, 0x545dac8d, 20, 2, 1, 13))
+        self.assertEqual(len(header), 0x72)
+        stimulus = struct.pack('<IIdId', 2, 0, 10000.0, 1, 6e9)
+        stimulus += b''.join(encode_cstringw(s) for s in (name, 'CH1_CALREG', 'Standard', ''))
+        stimulus += guid.bytes_le + struct.pack('<BII BI', 0, 0, 0, 0, 1)
+        stimulus += encode_cstringw('2P+/1-2')
+        terms = [f'SourcePowerCorrection({p})' for p in (1, 2)]
+        table = struct.pack('<I', len(terms)) + b''.join(
+            self.complex_trace(key, 1, range(3), save_axis=False) for key in terms
+        )
+        parsed = parse_cal_file(header + stimulus + table)
+        self.assertTrue(parsed.header.stimulus_follows_header)
+        self.assertEqual(parsed.header.schemas, {})
+        self.assertEqual(parsed.raw_measurements, [])
+        self.assertEqual(parsed.stimulus_header.calset_guid, str(guid))
+        self.assertEqual(parsed.stimulus_header.params, {0: 10000.0, 1: 6e9})
+        self.assertEqual([t.key for t in parsed.power_error_terms], terms)
+
+        different_guid = stimulus.replace(guid.bytes_le, UUID(int=42).bytes_le)
+        with self.assertRaises(ValueError):
+            parse_cal_file(header + different_guid + table)
+
     def test_power_tables_and_distinct_frequency_ranges(self):
         header = (encode_cstringw('PNA Cal File') + struct.pack('<III', 1, 3, 1)
                   + encode_cstringw('SMC') + UUID(int=1).bytes_le

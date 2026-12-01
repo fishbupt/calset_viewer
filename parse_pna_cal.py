@@ -161,6 +161,7 @@ class CalSetHeader:
     unk_4: int
     schemas: Dict[str, int] = field(default_factory=dict)
     calset_records: List[CalSetHeaderRecord] = field(default_factory=list)
+    stimulus_follows_header: bool = False
 
 
 @dataclass
@@ -309,7 +310,28 @@ def parse_section1_header(r: BinaryReader) -> CalSetHeader:
     unk_2 = r.u32()
     unk_3 = r.u32()
     unk_4 = r.u16()
+    table_offset = r.pos
     schema_count = r.u32()
+    stimulus_follows_header = False
+    if schema_count and not r.peek_is_cstringw():
+        # Some SMC exports omit both schema and raw trace tables. Recognize
+        # this layout only when the complete stimulus identifies this CalSet.
+        try:
+            candidate = parse_section3_stimulus_header(BinaryReader(r.data, table_offset))
+            stimulus_follows_header = (
+                len(calset_records) == 1
+                and candidate.calset_guid == first_record.guid
+                and candidate.name == first_record.name
+                and bool(candidate.port_config)
+                and bool(candidate.params)
+                and all(math.isfinite(value) for value in candidate.params.values())
+            )
+        except (ValueError, EOFError, struct.error, UnicodeError, OverflowError):
+            pass
+        if stimulus_follows_header:
+            r.pos = table_offset
+            schema_count = 0
+            LOGGER.debug("Direct stimulus follows header at 0x%X; schema and raw tables absent", table_offset)
     LOGGER.debug("Section 1 schema entries: %d, starting at 0x%X", schema_count, r.pos)
     schemas: Dict[str, int] = {}
     for _ in range(schema_count):
@@ -330,6 +352,7 @@ def parse_section1_header(r: BinaryReader) -> CalSetHeader:
         unk_4=unk_4,
         schemas=schemas,
         calset_records=calset_records,
+        stimulus_follows_header=stimulus_follows_header,
     )
 
 
@@ -860,7 +883,7 @@ def parse_cal_file(data: bytes) -> ParsedCalFile:
     LOGGER.debug("Section 1 FileHeader at 0x%X", r.pos)
     header = parse_section1_header(r)
     LOGGER.debug("Section 2 RawMeasurements at 0x%X", r.pos)
-    raw_traces = parse_trace_map(r)
+    raw_traces = [] if header.stimulus_follows_header else parse_trace_map(r)
 
     saved_pos = r.pos
     stim_header: Optional[StimulusHeader] = None
