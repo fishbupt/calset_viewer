@@ -8,3 +8,13 @@ dependencies = [
     "matplotlib>=3.8,<4",
     "PyQt6>=6.6,<7",
 ]
+
+[project.scripts]
+calset-viewer = "calset_viewer_gui:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["calset_viewer_gui", "calset_operations", "parse_pna_cal"]

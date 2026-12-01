@@ -10,10 +10,11 @@
 git clone https://github.com/fishbupt/calset_viewer.git
 cd calset_viewer
 uv sync --locked
-uv run --locked python calset_viewer_gui.py
+uv run calset-viewer
 ```
 
 项目通过 `pyproject.toml` 声明 PyQt6 和 Matplotlib 依赖，并通过 `uv.lock` 锁定依赖版本。
+也可使用 `uv run --locked calset-viewer`，并在命令末尾附加 `.cal` 文件路径。
 
 ## 命令行解析与导出
 
