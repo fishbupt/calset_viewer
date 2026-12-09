@@ -11,10 +11,14 @@ dependencies = [
 
 [project.scripts]
 calset-viewer = "calset_viewer_gui:main"
+calset-viewer-build = "build_calset_viewer:main"
+
+[dependency-groups]
+build = ["pyinstaller>=6.14,<7"]
 
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["calset_viewer_gui", "calset_operations", "parse_pna_cal", "multi_compare", "multi_compare_gui"]
+py-modules = ["calset_viewer_gui", "calset_operations", "parse_pna_cal", "multi_compare", "multi_compare_gui", "build_calset_viewer"]

@@ -16,6 +16,16 @@ uv run calset-viewer
 项目通过 `pyproject.toml` 声明 PyQt6 和 Matplotlib 依赖，并通过 `uv.lock` 锁定依赖版本。
 也可使用 `uv run --locked calset-viewer`，并在命令末尾附加 `.cal` 文件路径。
 
+## 打包 Windows 可执行程序
+
+在 Windows 上打开 PowerShell，进入仓库目录并运行：
+
+```powershell
+uv run --locked --group build calset-viewer-build
+```
+
+打包完成后，双击 `dist\CalSetViewer.exe` 即可启动。这个单文件可复制到其他同架构的 Windows 电脑运行，无需安装 Python 或 uv。出现启动错误时，在打包命令末尾追加 `--console`，重新生成后从 PowerShell 启动程序查看错误。
+
 ## 命令行解析与导出
 
 `parse_pna_cal.py` 已随项目提供，仅使用 Python 标准库。在仓库目录可直接执行：
