@@ -2,13 +2,34 @@ import math
 import unittest
 from pathlib import Path
 from parse_pna_cal import CalSetHeader, CalSetHeaderRecord, ComplexTrace, ErrorTermSet, MappedMeasurementGroup, ParsedCalFile
-from multi_compare import compare_trace, datasets_from_parsed, value_components
+from multi_compare import compare_trace, datasets_from_parsed, marker_sample, nearest_marker_index, value_components
 
 
 def trace(name, values, axis=(1e9, 2e9)):
     return ComplexTrace(name, 2, 3, 1, [(v.real, v.imag) for v in values], axis)
 
 class MultiComparisonTests(unittest.TestCase):
+    def test_marker_exact_matching_missing_axes_and_duplicates(self):
+        reference = trace('x', [1 + 2j, 3 + 4j], (1e9, 2e9))
+        current = trace('x', [8 + 9j, 5 + 6j], (1.5e9, 2e9))
+        self.assertEqual(nearest_marker_index(reference, 1.9e9), 1)
+        sample = marker_sample(reference, current, 1)
+        self.assertEqual((sample.status, sample.frequency_hz, sample.point_index, sample.value),
+                         ('频点匹配', 2e9, 1, (5., 6.)))
+        self.assertEqual(marker_sample(reference, current, 0).status, '无对应频点')
+        duplicate = trace('x', [5j, 6j], (2e9, 2e9))
+        self.assertEqual(marker_sample(reference, duplicate, 1).status, '频点重复，无法唯一对应')
+        self.assertEqual(marker_sample(duplicate, duplicate, 1, is_reference=True).value, (0., 6.))
+        no_axis = trace('x', [5j, 6j], None)
+        self.assertEqual(marker_sample(reference, no_axis, 1).status, '频率轴未确认')
+        self.assertEqual(marker_sample(reference, no_axis, 1, allow_point_order=True).value, (0., 6.))
+        self.assertEqual(marker_sample(reference, trace('x', [1j], None), 1, allow_point_order=True).status,
+                         '点数不同，无法按点序对应')
+        self.assertEqual(marker_sample(reference, None, 0).status, '当前文件缺少此项')
+        with self.assertRaises(ValueError):
+            nearest_marker_index(no_axis, 2e9)
+        with self.assertRaises(ValueError):
+            nearest_marker_index(reference, float('nan'))
     def test_phase_wrap_and_complex_statistics(self):
         a = trace('Directivity(1,1)', [complex(math.cos(math.radians(179)), math.sin(math.radians(179))), 2j])
         b = trace('Directivity(1,1)', [complex(math.cos(math.radians(-179)), math.sin(math.radians(-179))), 1j])

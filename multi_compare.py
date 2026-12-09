@@ -38,6 +38,62 @@ class Comparison:
     peak_index: int | None = None
 
 
+@dataclass(frozen=True)
+class MarkerSample:
+    status: str
+    point_index: int | None = None
+    frequency_hz: float | None = None
+    value: tuple[float, float] | None = None
+
+
+def trace_axis(trace: ComplexTrace | None) -> tuple[float, ...] | None:
+    if trace is None or trace.frequencies_hz is None or len(trace.frequencies_hz) != len(trace.points):
+        return None
+    if not all(math.isfinite(freq) for freq in trace.frequencies_hz):
+        return None
+    return trace.frequencies_hz
+
+
+def nearest_marker_index(trace: ComplexTrace, frequency_hz: float) -> int:
+    axis = trace_axis(trace)
+    if not axis:
+        raise ValueError('参考数据缺少有效的逐点频率轴。')
+    if not math.isfinite(frequency_hz) or frequency_hz < 0:
+        raise ValueError('请输入非负且有限的频率。')
+    return min(range(len(axis)), key=lambda i: abs(axis[i] - frequency_hz))
+
+
+def marker_sample(reference: ComplexTrace | None, current: ComplexTrace | None, index: int, *,
+                  is_reference: bool = False, allow_point_order: bool = False) -> MarkerSample:
+    if reference is None or not 0 <= index < len(reference.points):
+        return MarkerSample('参考数据缺失或索引无效')
+    if current is None:
+        return MarkerSample('当前文件缺少此项')
+    ref_axis, current_axis = trace_axis(reference), trace_axis(current)
+    frequency = ref_axis[index] if ref_axis is not None else None
+    if is_reference:
+        matched_index, status = index, ('参考频点' if frequency is not None else '参考点序（频率未确认）')
+    elif ref_axis is None or current_axis is None:
+        if not allow_point_order:
+            return MarkerSample('频率轴未确认')
+        if len(current.points) != len(reference.points):
+            return MarkerSample('点数不同，无法按点序对应')
+        matched_index, status = index, '按点序（频率未确认）'
+    else:
+        matches = [i for i, value in enumerate(current_axis)
+                   if math.isclose(value, frequency, rel_tol=1e-12, abs_tol=1e-6)]
+        if not matches:
+            return MarkerSample('无对应频点')
+        if len(matches) > 1:
+            return MarkerSample('频点重复，无法唯一对应')
+        matched_index, status = matches[0], '频点匹配'
+    actual_frequency = current_axis[matched_index] if current_axis is not None else None
+    value = current.points[matched_index]
+    if not all(math.isfinite(v) for v in value):
+        return MarkerSample('数值非有限', matched_index, actual_frequency)
+    return MarkerSample(status, matched_index, actual_frequency, value)
+
+
 def datasets_from_parsed(path: Path, parsed: ParsedCalFile) -> list[Dataset]:
     def index_traces(traces: list[ComplexTrace], name: str, category: str) -> dict[str, ComplexTrace]:
         result = {}
