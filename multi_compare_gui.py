@@ -6,7 +6,6 @@ import logging
 import math
 from pathlib import Path
 from PyQt6.QtCore import Qt, QObject, QThread, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox, QPushButton, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -37,11 +36,12 @@ class MultiComparisonDialog(QDialog):
     def __init__(self, parent, current_path, parsed, plot_class):
         super().__init__(parent)
         self.setWindowTitle('多 CalSet 误差项比较')
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.resize(1400, 850)
         self.datasets = []
         self.worker = self.thread = None
         self.results = []
-        self._windowed_geometry = None
         root = QVBoxLayout(self)
         split = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(split, 1)
@@ -78,7 +78,6 @@ class MultiComparisonDialog(QDialog):
         bar = QHBoxLayout(); self.info = QLabel('添加至少两份 CalSet 后比较。'); self.info.setWordWrap(True)
         bar.addWidget(self.info, 1)
         self.mode = QComboBox(); self.mode.addItems(['幅度（dB）', '相位（°）', '实部', '虚部']); bar.addWidget(self.mode)
-        self.full_btn = QPushButton('全屏'); bar.addWidget(self.full_btn)
         layout.addLayout(bar)
         self.plot = plot_class(self); layout.addWidget(self.plot, 3)
         self.summary = QTableWidget(0, len(HEADERS)); self.summary.setHorizontalHeaderLabels(HEADERS)
@@ -95,8 +94,6 @@ class MultiComparisonDialog(QDialog):
         self.files.itemChanged.connect(self.files_changed)
         self.point_order.toggled.connect(self.show_term); self.common.toggled.connect(self.refresh_terms)
         self.terms.currentCellChanged.connect(self.show_term); self.mode.currentIndexChanged.connect(self.show_term)
-        self.full_btn.clicked.connect(self.toggle_fullscreen)
-        self.full_shortcut = QShortcut(QKeySequence('F11'), self); self.full_shortcut.activated.connect(self.toggle_fullscreen)
         self.export_summary.clicked.connect(self.save_summary); self.export_points.clicked.connect(self.save_points)
         close.clicked.connect(self.reject)
         groups = datasets_from_parsed(current_path, parsed)
@@ -260,19 +257,6 @@ class MultiComparisonDialog(QDialog):
         lower.set_xlabel('Frequency (GHz)' if use_frequency else 'Point index (frequency not confirmed)')
         for ax in (upper, lower): ax.grid(True, color='#E7ECF3'); ax.tick_params(labelsize=8)
         fig.subplots_adjust(left=.12, right=.97, top=.95, bottom=.16); canvas.draw_idle()
-
-    def toggle_fullscreen(self):
-        if self.isFullScreen():
-            self.showNormal()
-            if self._windowed_geometry: self.restoreGeometry(self._windowed_geometry)
-            self.full_btn.setText('全屏')
-        else:
-            self._windowed_geometry = self.saveGeometry(); self.showFullScreen(); self.full_btn.setText('退出全屏')
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
-            self.toggle_fullscreen(); event.accept(); return
-        super().keyPressEvent(event)
 
     def save_summary(self):
         path, _ = QFileDialog.getSaveFileName(self, '导出比较汇总', 'calset_summary.csv', 'CSV (*.csv)')
