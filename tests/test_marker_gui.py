@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 from calset_viewer_gui import TracePlotWidget
 from multi_compare import datasets_from_parsed
@@ -19,6 +21,10 @@ def parsed(name, value, axis=(1e9, 2e9)):
     term = ComplexTrace('Directivity(1,1)', 2, 3, 1, [(value, 0.), (value + 1, 0.)], axis)
     mapped = ComplexTrace('SA(1,1)', 2, 3, 1, [(value + 10, 0.), (value + 11, 0.)], axis)
     return ParsedCalFile(0, header, [], named_error_terms=[term], mapped_measurements=[mapped])
+
+
+def marker_readings(dialog):
+    return [row.get_text() for row in dialog.marker_annotation.get_child().get_children()]
 
 
 class MarkerGuiTests(unittest.TestCase):
@@ -49,11 +55,11 @@ class MarkerGuiTests(unittest.TestCase):
         self.assertEqual(d.marker_samples[0][1].value, (2., 0.))
         self.assertEqual(d.marker_samples[1][1].value, (5., 0.))
         self.assertIn('输入偏差', d.marker_info.text())
-        self.assertEqual(d.marker_annotation.get_position(), (.99, .98))
-        self.assertIn('C1 (ref)', d.marker_annotation.get_text())
         d.mode.setCurrentIndex(2)
-        self.assertIn('C1 (ref): 2', d.marker_annotation.get_text())
-        self.assertIn('C2: 5', d.marker_annotation.get_text())
+        self.assertEqual(marker_readings(d), ['2', '5'])
+        plot = d.plot.figure.axes[0]
+        self.assertEqual([label.get_text() for label in plot.get_legend().get_texts()],
+                         [d.datasets[0].label + ' (reference)', d.datasets[1].label])
         self.assertGreaterEqual(len(d.marker_artists), 4)
         d.plot_marker_clicked(SimpleNamespace(button=1, xdata=1.0, inaxes=d.plot.figure.axes[0]))
         self.assertEqual(d.marker_index.value(), 0)
@@ -70,12 +76,39 @@ class MarkerGuiTests(unittest.TestCase):
         d.refresh_files()
         self.assertEqual(d.marker_samples[1][1].status, '频率轴未确认')
         self.assertIsNone(d.marker_samples[1][1].value)
-        self.assertIn('frequency unknown', d.marker_annotation.get_text())
+        self.assertEqual(marker_readings(d)[1], '—')
+        self.assertIn('频率轴未确认', d.marker_info.toolTip())
         d.point_order.setChecked(True)
         self.assertEqual(d.marker_samples[1][1].status, '按点序（频率未确认）')
         self.assertEqual(d.marker_samples[1][1].value, (4., 0.))
         self.assertIsNone(d.marker_samples[1][1].frequency_hz)
-        self.assertIn('(index only)', d.marker_annotation.get_text())
+        self.assertIn('按点序（频率未确认）', d.marker_info.toolTip())
+
+    def test_arrow_keys_step_marker_and_respect_editing_and_bounds(self):
+        d = self.dialog
+        key = Qt.Key
+        d.marker_go.setFocus()
+        QTest.keyClick(d.marker_go, key.Key_Right)
+        self.assertEqual(d.marker_index.value(), 1)
+        self.assertEqual(d.marker_samples[0][1].frequency_hz, 2e9)
+        QTest.keyClick(d.marker_go, key.Key_Right)
+        self.assertEqual(d.marker_index.value(), 1)
+
+        d.marker_frequency.setFocus()
+        d.marker_frequency.setCursorPosition(2)
+        QTest.keyClick(d.marker_frequency, key.Key_Left)
+        self.assertEqual(d.marker_frequency.cursorPosition(), 1)
+        self.assertEqual(d.marker_index.value(), 1)
+
+        d.terms.setFocus()
+        QTest.keyClick(d.terms, key.Key_Left)
+        self.assertEqual(d.marker_index.value(), 0)
+        QTest.keyClick(d.terms, key.Key_Left)
+        self.assertEqual(d.marker_index.value(), 0)
+
+        d.marker_enabled.setChecked(False)
+        QTest.keyClick(d.terms, key.Key_Right)
+        self.assertEqual(d.marker_index.value(), 0)
 
     def test_comparison_exports_remain_available(self):
         d = self.dialog

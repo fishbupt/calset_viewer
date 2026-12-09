@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import Path
 from PyQt6.QtCore import Qt, QObject, QThread, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -91,6 +92,7 @@ class MultiComparisonDialog(QDialog):
         layout.addLayout(bar)
         marker_bar = QHBoxLayout()
         self.marker_enabled = QCheckBox('Marker'); self.marker_enabled.setChecked(True)
+        self.marker_enabled.setToolTip('按 ← / → 将 Marker 移到相邻参考采样点。')
         marker_bar.addWidget(self.marker_enabled)
         marker_bar.addWidget(QLabel('频率 (Hz)'))
         self.marker_frequency = QLineEdit(); self.marker_frequency.setPlaceholderText('输入频率，定位最近采样点')
@@ -116,6 +118,11 @@ class MultiComparisonDialog(QDialog):
         self.marker_index.valueChanged.connect(self.marker_index_changed)
         self.marker_go.clicked.connect(self.locate_marker)
         self.marker_frequency.returnPressed.connect(self.locate_marker)
+        self.marker_shortcuts = []
+        for key, offset in ((Qt.Key.Key_Left, -1), (Qt.Key.Key_Right, 1)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda step=offset: self.step_marker(step))
+            self.marker_shortcuts.append(shortcut)
         if self.plot.canvas is not None:
             self.plot.canvas.mpl_connect('button_press_event', self.plot_marker_clicked)
         self.export_summary.clicked.connect(self.save_summary); self.export_points.clicked.connect(self.save_points)
@@ -240,6 +247,9 @@ class MultiComparisonDialog(QDialog):
             self.info.setText(f'当前选择没有可比较的{self.category.currentText()}。')
             self.marker_identity = None; self.marker_samples = []; self.marker_annotation = None
             self.marker_frequency.setEnabled(False); self.marker_go.setEnabled(False); self.marker_index.setEnabled(False)
+            for shortcut in self.marker_shortcuts:
+                shortcut.setEnabled(False)
+            self.marker_info.setToolTip('')
             self.marker_info.setText('参考数据不可用')
             if self.plot.figure: self.plot.figure.clear(); self.plot.canvas.draw_idle()
             return
@@ -277,7 +287,7 @@ class MultiComparisonDialog(QDialog):
             x = [hz / 1e9 for hz in tr.frequencies_hz] if use_frequency else list(range(len(tr.points)))
             y = [value_components(v)[mode] if mode < 2 else v[mode - 2] for v in tr.points]
             upper.plot(x, y, color=COLORS[i % len(COLORS)], linestyle='--' if i == ref_index else '-', linewidth=1.2,
-                       label=f'C{i + 1}: {self.datasets[i].label}' + (' (reference)' if i == ref_index else ''))
+                       label=self.datasets[i].label + (' (reference)' if i == ref_index else ''))
         for d, _, _, r in self.results:
             if not r.residuals: continue
             x = [f / 1e9 for f in r.frequency_hz] if use_frequency and r.frequency_hz is not None else list(range(len(r.residuals)))
@@ -309,6 +319,10 @@ class MultiComparisonDialog(QDialog):
     def marker_index_changed(self, _index):
         self.refresh_marker()
 
+    def step_marker(self, offset):
+        if self.marker_index.isEnabled():
+            self.marker_index.stepBy(offset)
+
     def locate_marker(self):
         context = self.marker_context()
         if context is None or context[3] is None:
@@ -322,6 +336,7 @@ class MultiComparisonDialog(QDialog):
         self.refresh_marker()
         actual = trace_axis(context[3])[index]
         self.marker_info.setText(f'最近采样点: {actual:.17g} Hz | 输入偏差: {actual - requested:.9g} Hz')
+        self.marker_go.setFocus()
 
     def plot_marker_clicked(self, event):
         if (not self.marker_enabled.isChecked() or event.button != 1 or event.xdata is None
@@ -350,6 +365,8 @@ class MultiComparisonDialog(QDialog):
         active = self.marker_enabled.isChecked() and context is not None and context[3] is not None and bool(context[3].points)
         ref_axis = trace_axis(context[3]) if active else None
         self.marker_index.setEnabled(active)
+        for shortcut in self.marker_shortcuts:
+            shortcut.setEnabled(active)
         self.marker_frequency.setEnabled(active and ref_axis is not None)
         self.marker_go.setEnabled(active and ref_axis is not None)
         for artist in self.marker_artists:
@@ -360,6 +377,7 @@ class MultiComparisonDialog(QDialog):
         self.marker_artists = []
         self.marker_annotation = None
         self.marker_samples = []
+        self.marker_info.setToolTip('')
         if not active:
             self.marker_info.setText('Marker 已关闭或参考数据不可用')
             if self.plot.canvas is not None: self.plot.canvas.draw_idle()
@@ -381,6 +399,7 @@ class MultiComparisonDialog(QDialog):
                                    allow_point_order=self.point_order.isChecked())
             samples.append(sample)
         self.marker_samples = list(zip(selected, samples))
+        self.marker_info.setToolTip('\n'.join(dict.fromkeys(sample.status for sample in samples)))
 
         if self.plot.figure is not None and len(self.plot.figure.axes) >= 2:
             upper, lower = self.plot.figure.axes[:2]
@@ -388,44 +407,33 @@ class MultiComparisonDialog(QDialog):
                 x_ref = ref_axis[index] / 1e9 if use_frequency else index
                 for ax in (upper, lower):
                     self.marker_artists.append(ax.axvline(x_ref, color='#D97706', linestyle='--', linewidth=1.7, zorder=9))
+                from matplotlib.offsetbox import AnchoredOffsetbox, TextArea, VPacker
+
                 mode = self.mode.currentIndex()
+                unit = (' dB', '°', '', '')[mode]
+                readings = []
                 for dataset_index, sample in zip(selected, samples):
+                    color = COLORS[dataset_index % len(COLORS)]
+                    value = math.nan
+                    if sample.value is not None:
+                        value = value_components(sample.value)[mode] if mode < 2 else sample.value[mode - 2]
+                    display = f'{value:.17g}{unit}' if math.isfinite(value) else '—'
+                    readings.append(TextArea(display, textprops={'fontsize': 9, 'color': color}))
                     if sample.value is None:
                         continue
                     x = sample.frequency_hz / 1e9 if use_frequency and sample.frequency_hz is not None else sample.point_index
-                    y = value_components(sample.value)[mode] if mode < 2 else sample.value[mode - 2]
-                    if x is not None and math.isfinite(y):
-                        artist, = upper.plot([x], [y], marker='D', linestyle='None', markersize=9,
-                                             color=COLORS[dataset_index % len(COLORS)],
+                    if x is not None and math.isfinite(value):
+                        artist, = upper.plot([x], [value], marker='D', linestyle='None', markersize=9,
+                                             color=color,
                                              markeredgecolor='#111827', markeredgewidth=1.2,
                                              zorder=10, label='_nolegend_')
                         self.marker_artists.append(artist)
-                quantity = ('dB', 'deg', 'real', 'imag')[mode]
-                header = f'Marker: {ref_axis[index]:.17g} Hz' if ref_axis is not None else f'Marker: point {index} (frequency unknown)'
-                lines = [header, f'Value: {quantity}']
-                labels = {
-                    '当前文件缺少此项': 'missing trace', '频率轴未确认': 'frequency unknown',
-                    '点数不同，无法按点序对应': 'point count mismatch', '无对应频点': 'no matching frequency',
-                    '频点重复，无法唯一对应': 'ambiguous frequency', '数值非有限': 'non-finite value',
-                    '参考数据缺失或索引无效': 'reference unavailable',
-                }
-                for dataset_index, sample in self.marker_samples:
-                    prefix = f'C{dataset_index + 1}' + (' (ref)' if dataset_index == ref_index else '')
-                    if sample.value is None:
-                        lines.append(f'{prefix}: {labels.get(sample.status, sample.status)}')
-                        continue
-                    value = value_components(sample.value)[mode] if mode < 2 else sample.value[mode - 2]
-                    display = f'{value:.17g}' if math.isfinite(value) else 'undefined'
-                    if sample.status == '按点序（频率未确认）':
-                        display += ' (index only)'
-                    if sample.frequency_hz is not None and ref_axis is not None and sample.frequency_hz != ref_axis[index]:
-                        display += f' @ {sample.frequency_hz:.17g} Hz'
-                    lines.append(f'{prefix}: {display}')
-                self.marker_annotation = upper.text(
-                    .99, .98, '\n'.join(lines), transform=upper.transAxes,
-                    ha='right', va='top', fontsize=8, color='#111827', zorder=20,
-                    bbox={'boxstyle': 'round,pad=0.4', 'facecolor': 'white', 'edgecolor': '#64748B', 'alpha': .95},
+                self.marker_annotation = AnchoredOffsetbox(
+                    loc='upper right', child=VPacker(children=readings, align='right', pad=0, sep=3),
+                    pad=.4, borderpad=.45, frameon=True, zorder=20,
                 )
+                self.marker_annotation.patch.set(facecolor='white', edgecolor='#64748B', alpha=.95)
+                upper.add_artist(self.marker_annotation)
                 self.marker_artists.append(self.marker_annotation)
             self.plot.canvas.draw_idle()
 
