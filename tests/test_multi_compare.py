@@ -1,0 +1,63 @@
+import math
+import unittest
+from pathlib import Path
+from parse_pna_cal import CalSetHeader, ComplexTrace, ErrorTermSet, ParsedCalFile
+from multi_compare import compare_trace, datasets_from_parsed, value_components
+
+
+def trace(name, values, axis=(1e9, 2e9)):
+    return ComplexTrace(name, 2, 3, 1, [(v.real, v.imag) for v in values], axis)
+
+class MultiComparisonTests(unittest.TestCase):
+    def test_phase_wrap_and_complex_statistics(self):
+        a = trace('Directivity(1,1)', [complex(math.cos(math.radians(179)), math.sin(math.radians(179))), 2j])
+        b = trace('Directivity(1,1)', [complex(math.cos(math.radians(-179)), math.sin(math.radians(-179))), 1j])
+        result = compare_trace(a, b)
+        self.assertEqual(result.status, '逐频点')
+        self.assertAlmostEqual(result.delta_phase[0], -2)
+        self.assertAlmostEqual(result.delta_db[1], 20 * math.log10(2))
+        self.assertEqual(result.peak_index, 1)
+        self.assertAlmostEqual(result.max_complex, 1)
+        self.assertAlmostEqual(result.rms_complex, math.sqrt(sum(abs(x)**2 for x in result.residuals) / 2))
+
+    def test_unknown_axes_require_confirmation_and_disagreement_never_uses_index(self):
+        v = [1+0j, 2+0j]
+        a, b = trace('X', v), trace('X', v, None)
+        self.assertEqual(compare_trace(a, b).status, '频率轴未确认')
+        self.assertEqual(compare_trace(b, b).status, '频率轴未确认')
+        self.assertEqual(compare_trace(a, b, allow_point_order=True).status, '按点序（频率未确认）')
+        self.assertEqual(compare_trace(a, trace('X', v, (1e9, 3e9)), allow_point_order=True).status, '频率轴不一致')
+        self.assertEqual(compare_trace(a, trace('X', [1+0j], None), allow_point_order=True).status, '点数不同或无数据')
+        self.assertEqual(compare_trace(None, a).status, '当前文件缺少此项')
+
+    def test_zeros_and_nonfinite(self):
+        a = trace('X', [0j, 1+0j]); b = trace('X', [1+0j, 1+0j])
+        result = compare_trace(a, b)
+        self.assertTrue(math.isnan(result.delta_db[0]))
+        self.assertTrue(math.isnan(result.delta_phase[0]))
+        self.assertEqual(result.max_complex, 1)
+        self.assertTrue(math.isnan(value_components((1e-16, 0))[0]))
+        self.assertEqual(compare_trace(trace('X', [complex(math.nan, 0), 1j]), b).status, '含非有限复数值')
+
+    def test_power_terms_are_included_without_guessing_axes(self):
+        h = CalSetHeader('PNA Cal File', 1, 3, 1, 'name', 'guid', '', 0, 0, 0, 0)
+        p = ParsedCalFile(0, h, [], named_error_terms=[trace('Directivity(1,1)', [1j, 1j])],
+                          power_error_terms=[trace('SourcePowerCorrection(1)', [1j, 1j], None)])
+        datasets = datasets_from_parsed(Path('a.cal'), p)
+        self.assertEqual(set(datasets[0].traces), {'directivity(1,1)', 'sourcepowercorrection(1)'})
+        self.assertIsNone(datasets[0].traces['sourcepowercorrection(1)'].frequencies_hz)
+        p.power_error_terms.append(trace('DIRECTIVITY(1,1)', [1j, 1j]))
+        with self.assertRaisesRegex(ValueError, '重复'):
+            datasets_from_parsed(Path('a.cal'), p)
+
+    def test_unidentified_matrix_rows_are_separate_from_named_terms(self):
+        h = CalSetHeader('PNA Cal File', 1, 3, 1, 'name', 'guid', '', 0, 0, 0, 0)
+        matrix = ErrorTermSet(0, 1006, 1, 1, [1, 2], [(50., 0.)] * 2,
+                              [1., 2.], [[(1., 0.), (2., 0.)]])
+        parsed = ParsedCalFile(0, h, [], error_term_set=matrix)
+        row = datasets_from_parsed(Path('a.cal'), parsed)[0].traces['未命名矩阵行 term 0']
+        self.assertEqual(row.frequencies_hz, (1e9, 2e9))
+        self.assertIn('仅按行号', compare_trace(row, row).status)
+
+if __name__ == '__main__':
+    unittest.main()

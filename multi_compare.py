@@ -1,0 +1,110 @@
+"""Comparison of named CalSet traces without interpolation."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from parse_pna_cal import ComplexTrace, ParsedCalFile
+from calset_operations import named_calset_groups
+
+MAGNITUDE_FLOOR = 1e-15
+
+@dataclass
+class Dataset:
+    path: Path
+    name: str
+    traces: dict[str, ComplexTrace]
+    port_info: str = "未知"
+    @property
+    def label(self) -> str:
+        return f"{self.path} | {self.name}"
+
+@dataclass
+class Comparison:
+    status: str
+    frequency_hz: tuple[float, ...] | None = None
+    residuals: tuple[complex, ...] = ()
+    delta_db: tuple[float, ...] = ()
+    delta_phase: tuple[float, ...] = ()
+    max_complex: float | None = None
+    rms_complex: float | None = None
+    max_db: float | None = None
+    max_phase: float | None = None
+    peak_index: int | None = None
+
+
+def datasets_from_parsed(path: Path, parsed: ParsedCalFile) -> list[Dataset]:
+    groups = named_calset_groups(parsed)
+    if not parsed.mapped_measurement_groups and not groups and parsed.error_term_set:
+        matrix = parsed.error_term_set
+        axis = tuple(f * 1e9 for f in matrix.freqs_ghz)
+        rows = [ComplexTrace(f'未命名矩阵行 Term {i}', 2, 4, 1, samples, axis)
+                for i, samples in enumerate(matrix.error_terms)]
+        if rows:
+            groups = [(parsed.header.calset_name, rows)]
+    if not parsed.mapped_measurement_groups and not groups and parsed.power_error_terms:
+        groups = [(parsed.header.calset_name, [])]
+    result = []
+    for name, traces in groups:
+        all_traces = list(traces)
+        if not parsed.mapped_measurement_groups:
+            all_traces.extend(parsed.power_error_terms)
+        by_key = {}
+        for trace in all_traces:
+            key = trace.key.casefold()
+            if key in by_key:
+                raise ValueError(f"CalSet {name} 含重复误差项名称：{trace.key}")
+            by_key[key] = trace
+        if by_key:
+            info = parsed.stimulus_header.port_config if parsed.stimulus_header else ""
+            if not info and parsed.error_term_set:
+                info = ", ".join(map(str, parsed.error_term_set.port_ids))
+            result.append(Dataset(path, name, by_key, info or "未知"))
+    return result
+
+
+def value_components(point: tuple[float, float]) -> tuple[float, float]:
+    re, im = point
+    magnitude = math.hypot(re, im)
+    if not math.isfinite(magnitude) or magnitude <= MAGNITUDE_FLOOR:
+        return math.nan, math.nan
+    return 20 * math.log10(magnitude), math.degrees(math.atan2(im, re))
+
+
+def compare_trace(current: ComplexTrace | None, reference: ComplexTrace | None, *, allow_point_order: bool = False) -> Comparison:
+    if reference is None:
+        return Comparison("参考文件缺少此项")
+    if current is None:
+        return Comparison("当前文件缺少此项")
+    count = len(reference.points)
+    if not count or len(current.points) != count:
+        return Comparison("点数不同或无数据")
+    a, b = current.frequencies_hz, reference.frequencies_hz
+    if a is None or b is None:
+        if not allow_point_order:
+            return Comparison("频率轴未确认")
+        axis, status = None, "按点序（频率未确认）"
+    else:
+        if (len(a) != count or len(b) != count or
+            not all(math.isfinite(x) and math.isfinite(y) and math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-6) for x, y in zip(a, b))):
+            return Comparison("频率轴不一致")
+        axis, status = tuple(b), "逐频点"
+    if current.key.startswith('未命名矩阵行 Term ') or reference.key.startswith('未命名矩阵行 Term '):
+        status += '（仅按行号，含义未确认）'
+    residuals = tuple(complex(*x) - complex(*y) for x, y in zip(current.points, reference.points))
+    errors = tuple(abs(v) for v in residuals)
+    if not all(math.isfinite(v) for v in errors):
+        return Comparison("含非有限复数值")
+    db, phase = [], []
+    for current_point, reference_point in zip(current.points, reference.points):
+        m, p = value_components(current_point)
+        mr, pr = value_components(reference_point)
+        db.append(m - mr)
+        phase.append((p - pr + 180) % 360 - 180)
+    valid_db = [abs(x) for x in db if math.isfinite(x)]
+    valid_phase = [abs(x) for x in phase if math.isfinite(x)]
+    peak = max(range(count), key=errors.__getitem__)
+    maximum = errors[peak]
+    rms = maximum * math.sqrt(math.fsum((v / maximum) ** 2 for v in errors) / count) if maximum else 0.0
+    return Comparison(status, axis, residuals, tuple(db), tuple(phase), maximum, rms,
+                      max(valid_db, default=None), max(valid_phase, default=None), peak)

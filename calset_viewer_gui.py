@@ -922,41 +922,14 @@ class CalSetViewerWindow(QMainWindow):
         if self.parsed is None or self.current_path is None:
             QMessageBox.information(self, "比较 CalSet", "请先打开待比较的 CalSet。")
             return
-        current = named_calset_groups(self.parsed)
-        if not current:
-            QMessageBox.information(self, "比较 CalSet", "当前文件缺少具名误差项。")
-            return
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "打开参考 CalSet", str(self.current_path.parent), CALSET_FILTER
-        )
-        if not filename:
-            return
-        path = Path(filename)
+        from multi_compare_gui import MultiComparisonDialog
         try:
-            reference = named_calset_groups(read_calset_document(path))
-        except (OSError, ValueError, EOFError) as exc:
-            LOGGER.exception("读取参考 CalSet 失败 | %s", path.name)
-            QMessageBox.critical(self, "读取参考 CalSet 失败", str(exc))
+            dialog = MultiComparisonDialog(self, self.current_path, self.parsed, TracePlotWidget)
+        except ValueError as exc:
+            LOGGER.exception("准备比较 CalSet 失败")
+            QMessageBox.critical(self, "比较 CalSet", str(exc))
             return
-        if not reference:
-            QMessageBox.information(self, "比较 CalSet", "参考文件缺少具名误差项。")
-            return
-
-        selections = []
-        for filepath, groups in ((self.current_path, current), (path, reference)):
-            index = 0
-            if len(groups) > 1:
-                options = [f"{i + 1}. {name}" for i, (name, _) in enumerate(groups)]
-                option, accepted = QInputDialog.getItem(
-                    self, "选择 CalSet", filepath.name, options, editable=False
-                )
-                if not accepted:
-                    return
-                index = options.index(option)
-            name, traces = groups[index]
-            selections.append((f"{filepath.name} | {name}", traces))
-        (left_name, left), (right_name, right) = selections
-        CalSetComparisonDialog(self, left_name, right_name, left, right).exec()
+        dialog.exec()
 
     def _update_status_bar(self, path: Path, parsed: ParsedCalFile) -> None:
         parts = [path.name, f"{parsed.file_size:,} B"]
