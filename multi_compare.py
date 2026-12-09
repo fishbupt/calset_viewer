@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from parse_pna_cal import ComplexTrace, ParsedCalFile
 from calset_operations import named_calset_groups
@@ -15,6 +15,11 @@ class Dataset:
     name: str
     traces: dict[str, ComplexTrace]
     port_info: str = "未知"
+    mapped_traces: dict[str, ComplexTrace] = field(default_factory=dict)
+
+    def traces_for(self, category: str) -> dict[str, ComplexTrace]:
+        return self.mapped_traces if category == 'mapped' else self.traces
+
     @property
     def label(self) -> str:
         return f"{self.path} | {self.name}"
@@ -34,6 +39,27 @@ class Comparison:
 
 
 def datasets_from_parsed(path: Path, parsed: ParsedCalFile) -> list[Dataset]:
+    def index_traces(traces: list[ComplexTrace], name: str, category: str) -> dict[str, ComplexTrace]:
+        result = {}
+        for trace in traces:
+            key = trace.key.casefold()
+            if key in result:
+                raise ValueError(f"CalSet {name} 的{category}含重复名称：{trace.key}")
+            result[key] = trace
+        return result
+
+    # A DIQ file may contain the same trace names in different CalSets.
+    # Keep each group's measurements associated with its own error terms.
+    if parsed.mapped_measurement_groups:
+        datasets = []
+        for group in parsed.mapped_measurement_groups:
+            name = group.calset.name
+            errors = index_traces(group.error_terms, name, '误差项')
+            mapped = index_traces(group.traces, name, '映射标准件测量')
+            if errors or mapped:
+                datasets.append(Dataset(path, name, errors, '未知', mapped))
+        return datasets
+
     groups = named_calset_groups(parsed)
     if not parsed.mapped_measurement_groups and not groups and parsed.error_term_set:
         matrix = parsed.error_term_set
@@ -42,24 +68,20 @@ def datasets_from_parsed(path: Path, parsed: ParsedCalFile) -> list[Dataset]:
                 for i, samples in enumerate(matrix.error_terms)]
         if rows:
             groups = [(parsed.header.calset_name, rows)]
-    if not parsed.mapped_measurement_groups and not groups and parsed.power_error_terms:
+    if not groups and (parsed.power_error_terms or parsed.mapped_measurements):
         groups = [(parsed.header.calset_name, [])]
     result = []
     for name, traces in groups:
         all_traces = list(traces)
         if not parsed.mapped_measurement_groups:
             all_traces.extend(parsed.power_error_terms)
-        by_key = {}
-        for trace in all_traces:
-            key = trace.key.casefold()
-            if key in by_key:
-                raise ValueError(f"CalSet {name} 含重复误差项名称：{trace.key}")
-            by_key[key] = trace
-        if by_key:
+        by_key = index_traces(all_traces, name, '误差项')
+        mapped = index_traces(parsed.mapped_measurements, name, '映射标准件测量')
+        if by_key or mapped:
             info = parsed.stimulus_header.port_config if parsed.stimulus_header else ""
             if not info and parsed.error_term_set:
                 info = ", ".join(map(str, parsed.error_term_set.port_ids))
-            result.append(Dataset(path, name, by_key, info or "未知"))
+            result.append(Dataset(path, name, by_key, info or "未知", mapped))
     return result
 
 

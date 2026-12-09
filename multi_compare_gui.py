@@ -35,7 +35,7 @@ class LoadWorker(QObject):
 class MultiComparisonDialog(QDialog):
     def __init__(self, parent, current_path, parsed, plot_class):
         super().__init__(parent)
-        self.setWindowTitle('多 CalSet 误差项比较')
+        self.setWindowTitle('多 CalSet 数据比较')
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.resize(1400, 850)
@@ -64,10 +64,15 @@ class MultiComparisonDialog(QDialog):
         sidebar.addWidget(QLabel('参考文件始终参与比较'))
         self.point_order = QCheckBox('允许按点序比较（频率未确认）')
         sidebar.addWidget(self.point_order)
-        sidebar.addWidget(QLabel('误差项'))
-        self.common = QCheckBox('仅显示共有误差项'); sidebar.addWidget(self.common)
+        sidebar.addWidget(QLabel('比较类别'))
+        self.category = QComboBox()
+        self.category.addItem('误差项', 'error')
+        self.category.addItem('映射标准件测量', 'mapped')
+        sidebar.addWidget(self.category)
+        sidebar.addWidget(QLabel('数据项'))
+        self.common = QCheckBox('仅显示共有数据项'); sidebar.addWidget(self.common)
         self.terms = QTableWidget(0, 2)
-        self.terms.setHorizontalHeaderLabels(['误差项', '存在 / 已选'])
+        self.terms.setHorizontalHeaderLabels(['数据项', '存在 / 已选'])
         self.terms.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.terms.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.terms.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -93,6 +98,7 @@ class MultiComparisonDialog(QDialog):
         self.reference.currentIndexChanged.connect(self.refresh_terms)
         self.files.itemChanged.connect(self.files_changed)
         self.point_order.toggled.connect(self.show_term); self.common.toggled.connect(self.refresh_terms)
+        self.category.currentIndexChanged.connect(self.category_changed)
         self.terms.currentCellChanged.connect(self.show_term); self.mode.currentIndexChanged.connect(self.show_term)
         self.export_summary.clicked.connect(self.save_summary); self.export_points.clicked.connect(self.save_points)
         close.clicked.connect(self.reject)
@@ -102,7 +108,7 @@ class MultiComparisonDialog(QDialog):
 
     def add_groups(self, path, groups):
         if not groups:
-            QMessageBox.information(self, '比较 CalSet', f'{path.name} 没有可比较的具名误差项。')
+            QMessageBox.information(self, '比较 CalSet', f'{path.name} 没有可比较的误差项或映射标准件测量。')
             return
         if len(groups) > 1:
             options = [f'{i + 1}. {g.name}' for i, g in enumerate(groups)]
@@ -181,21 +187,29 @@ class MultiComparisonDialog(QDialog):
     def selected(self):
         return [i for i in range(len(self.datasets)) if self.files.item(i, 0).checkState() == Qt.CheckState.Checked]
 
+    def category_changed(self):
+        self.terms.blockSignals(True)
+        self.terms.setRowCount(0)
+        self.terms.blockSignals(False)
+        self.refresh_terms()
+
     def refresh_terms(self):
         selected = self.selected(); ref = self.reference.currentIndex()
         if ref >= 0 and ref not in selected: selected = [ref] + selected
         old = self.terms.item(self.terms.currentRow(), 0)
         old_key = old.data(Qt.ItemDataRole.UserRole) if old else None
-        keys = set().union(*(set(self.datasets[i].traces) for i in selected)) if selected else set()
+        category = self.category.currentData()
+        tables = {i: self.datasets[i].traces_for(category) for i in selected}
+        keys = set().union(*(set(tables[i]) for i in selected)) if selected else set()
         if self.common.isChecked() and selected:
-            keys = set.intersection(*(set(self.datasets[i].traces) for i in selected))
+            keys = set.intersection(*(set(tables[i]) for i in selected))
         self.terms.blockSignals(True); self.terms.setRowCount(len(keys))
         chosen = 0
         for row, key in enumerate(sorted(keys)):
-            trace = next(self.datasets[i].traces[key] for i in selected if key in self.datasets[i].traces)
+            trace = next(tables[i][key] for i in selected if key in tables[i])
             item = QTableWidgetItem(trace.key); item.setData(Qt.ItemDataRole.UserRole, key)
             self.terms.setItem(row, 0, item)
-            self.terms.setItem(row, 1, QTableWidgetItem(f'{sum(key in self.datasets[i].traces for i in selected)} / {len(selected)}'))
+            self.terms.setItem(row, 1, QTableWidgetItem(f'{sum(key in tables[i] for i in selected)} / {len(selected)}'))
             if key == old_key: chosen = row
         if keys: self.terms.setCurrentCell(chosen, 0)
         self.terms.blockSignals(False); self.show_term()
@@ -205,13 +219,15 @@ class MultiComparisonDialog(QDialog):
         self.results = []
         if not item or ref_index < 0:
             self.summary.setRowCount(0); self.export_summary.setEnabled(False); self.export_points.setEnabled(False)
+            self.info.setText(f'当前选择没有可比较的{self.category.currentText()}。')
             if self.plot.figure: self.plot.figure.clear(); self.plot.canvas.draw_idle()
             return
         key = item.data(Qt.ItemDataRole.UserRole); ref = self.datasets[ref_index]
         selected = self.selected(); selected = [ref_index] + [i for i in selected if i != ref_index]
-        reference = ref.traces.get(key)
+        category = self.category.currentData()
+        reference = ref.traces_for(category).get(key)
         for i in selected[1:]:
-            d = self.datasets[i]; current = d.traces.get(key)
+            d = self.datasets[i]; current = d.traces_for(category).get(key)
             result = compare_trace(current, reference, allow_point_order=self.point_order.isChecked())
             self.results.append((d, current, reference, result))
         self.summary.setRowCount(len(self.results))
@@ -223,7 +239,8 @@ class MultiComparisonDialog(QDialog):
             fmt = lambda x: '' if x is None else f'{x:.8g}'
             vals = [d.label, r.status, f'{nvalid}/{total}', fmt(r.max_complex), fmt(r.rms_complex), fmt(r.max_db), fmt(r.max_phase), peak]
             for col, value in enumerate(vals): self.summary.setItem(i, col, QTableWidgetItem(value))
-        self.info.setText(f'{item.text()} | 参考: {ref.label} | Δ = 当前 − 参考 | 幅度为复数模的 dB 值；功率 dB 修正量请查看实部')
+        hint = '；功率 dB 修正量请查看实部' if category == 'error' else ''
+        self.info.setText(f'{self.category.currentText()} | {item.text()} | 参考: {ref.label} | Δ = 当前 − 参考 | 幅度为复数模的 dB 值{hint}')
         self.export_summary.setEnabled(bool(self.results)); self.export_points.setEnabled(any(r.residuals for _, _, _, r in self.results))
         self.draw_plot(key, selected, ref_index)
 
@@ -233,7 +250,7 @@ class MultiComparisonDialog(QDialog):
         fig.clear(); grid = fig.add_gridspec(2, 1, height_ratios=(2, 1), hspace=.12)
         upper = fig.add_subplot(grid[0]); lower = fig.add_subplot(grid[1], sharex=upper)
         upper.tick_params(labelbottom=False); mode = self.mode.currentIndex()
-        traces = [self.datasets[i].traces.get(key) for i in selected]
+        traces = [self.datasets[i].traces_for(self.category.currentData()).get(key) for i in selected]
         use_frequency = all(t is None or (t.frequencies_hz is not None and len(t.frequencies_hz) == len(t.points)) for t in traces)
         for i, tr in zip(selected, traces):
             if tr is None: continue
@@ -263,24 +280,24 @@ class MultiComparisonDialog(QDialog):
         if not path: return
         try:
             with open(path, 'w', newline='', encoding='utf-8-sig') as f:
-                writer = csv.writer(f); writer.writerow(['参考', '误差项', *HEADERS])
+                writer = csv.writer(f); writer.writerow(['参考', '类别', '数据项', *HEADERS])
                 for term, d, current, reference, r in self.all_results():
                     total = len(reference.points) if reference else (len(current.points) if current else 0)
                     valid = sum(math.isfinite(x) for x in r.delta_phase)
                     peak = (f'{r.frequency_hz[r.peak_index]:.12g} Hz' if r.frequency_hz is not None and r.peak_index is not None else
                             f'索引 {r.peak_index}' if r.peak_index is not None else '')
                     fmt = lambda x: '' if x is None else f'{x:.8g}'
-                    writer.writerow([self.reference.currentText(), term, d.label, r.status, f'{valid}/{total}',
+                    writer.writerow([self.reference.currentText(), self.category.currentText(), term, d.label, r.status, f'{valid}/{total}',
                                      fmt(r.max_complex), fmt(r.rms_complex), fmt(r.max_db), fmt(r.max_phase), peak])
         except OSError as exc: QMessageBox.critical(self, '导出失败', str(exc))
 
     def save_points(self):
-        path, _ = QFileDialog.getSaveFileName(self, '导出全部误差项逐点数据', 'calset_points.csv', 'CSV (*.csv)')
+        path, _ = QFileDialog.getSaveFileName(self, '导出当前类别全部逐点数据', 'calset_points.csv', 'CSV (*.csv)')
         if not path: return
         try:
             with open(path, 'w', newline='', encoding='utf-8-sig') as f:
                 writer = csv.writer(f)
-                writer.writerow(['reference', 'current', 'term', 'status', 'point_index', 'frequency_hz',
+                writer.writerow(['reference', 'current', 'category', 'term', 'status', 'point_index', 'frequency_hz',
                                  'current_real', 'current_imag', 'reference_real', 'reference_imag',
                                  'current_magnitude_db', 'current_phase_deg', 'reference_magnitude_db', 'reference_phase_deg',
                                  'delta_real', 'delta_imag', 'delta_db', 'delta_phase_deg'])
@@ -288,7 +305,7 @@ class MultiComparisonDialog(QDialog):
                     for i, diff in enumerate(r.residuals):
                         cm, cp = value_components(current.points[i])
                         rm, rp = value_components(reference.points[i])
-                        writer.writerow([self.reference.currentText(), d.label, term, r.status, i,
+                        writer.writerow([self.reference.currentText(), d.label, self.category.currentText(), term, r.status, i,
                                          r.frequency_hz[i] if r.frequency_hz is not None else '',
                                          *current.points[i], *reference.points[i],
                                          *(v if math.isfinite(v) else '' for v in (cm, cp, rm, rp)), diff.real, diff.imag,
@@ -304,12 +321,13 @@ class MultiComparisonDialog(QDialog):
         for row in range(self.terms.rowCount()):
             item = self.terms.item(row, 0)
             key = item.data(Qt.ItemDataRole.UserRole)
-            reference = ref.traces.get(key)
+            category = self.category.currentData()
+            reference = ref.traces_for(category).get(key)
             for i in self.selected():
                 if i == ref_index:
                     continue
                 d = self.datasets[i]
-                current = d.traces.get(key)
+                current = d.traces_for(category).get(key)
                 yield item.text(), d, current, reference, compare_trace(
                     current, reference, allow_point_order=self.point_order.isChecked()
                 )

@@ -1,7 +1,7 @@
 import math
 import unittest
 from pathlib import Path
-from parse_pna_cal import CalSetHeader, ComplexTrace, ErrorTermSet, ParsedCalFile
+from parse_pna_cal import CalSetHeader, CalSetHeaderRecord, ComplexTrace, ErrorTermSet, MappedMeasurementGroup, ParsedCalFile
 from multi_compare import compare_trace, datasets_from_parsed, value_components
 
 
@@ -58,6 +58,32 @@ class MultiComparisonTests(unittest.TestCase):
         row = datasets_from_parsed(Path('a.cal'), parsed)[0].traces['未命名矩阵行 term 0']
         self.assertEqual(row.frequencies_hz, (1e9, 2e9))
         self.assertIn('仅按行号', compare_trace(row, row).status)
+
+    def test_mapped_only_and_error_terms_remain_separate(self):
+        h = CalSetHeader('PNA Cal File', 1, 3, 1, 'name', 'guid', '', 0, 0, 0, 0)
+        mapped = trace('SA(1,1)', [1j, 2j], None)
+        error = trace('SA(1,1)', [3j, 4j])
+        parsed = ParsedCalFile(0, h, [], mapped_measurements=[mapped])
+        dataset = datasets_from_parsed(Path('a.cal'), parsed)[0]
+        self.assertEqual(dataset.traces, {})
+        self.assertIs(dataset.mapped_traces['sa(1,1)'], mapped)
+        parsed.named_error_terms = [error]
+        dataset = datasets_from_parsed(Path('a.cal'), parsed)[0]
+        self.assertIs(dataset.traces['sa(1,1)'], error)
+        self.assertIs(dataset.traces_for('mapped')['sa(1,1)'], mapped)
+        self.assertEqual(compare_trace(mapped, mapped).status, '频率轴未确认')
+        self.assertEqual(compare_trace(mapped, mapped, allow_point_order=True).status, '按点序（频率未确认）')
+
+    def test_diq_mapped_traces_stay_with_their_own_calset(self):
+        h = CalSetHeader('PNA Cal File', 1, 3, 1, 'DIQ1', 'guid', '', 0, 0, 0, 0)
+        records = [CalSetHeaderRecord(f'DIQ{i}', str(i), '', 0) for i in (1, 2, 3)]
+        groups = [MappedMeasurementGroup(record, [trace('SA_0(1,1)', [complex(i), complex(i)])], [])
+                  for i, record in enumerate(records, 1)]
+        parsed = ParsedCalFile(0, h, [], mapped_measurement_groups=groups)
+        datasets = datasets_from_parsed(Path('diq.cal'), parsed)
+        self.assertEqual([d.name for d in datasets], ['DIQ1', 'DIQ2', 'DIQ3'])
+        self.assertEqual([d.mapped_traces['sa_0(1,1)'].points[0][0] for d in datasets], [1, 2, 3])
+        self.assertTrue(all(not d.traces for d in datasets))
 
 if __name__ == '__main__':
     unittest.main()
