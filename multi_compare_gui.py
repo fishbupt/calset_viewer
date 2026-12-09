@@ -8,7 +8,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QSplitter,
-    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from calset_operations import read_calset_document
 from multi_compare import (Dataset, compare_trace, datasets_from_parsed, marker_sample,
                            nearest_marker_index, trace_axis, value_components)
@@ -17,7 +17,6 @@ LOGGER = logging.getLogger('calset_viewer')
 FILTER = '校准文件 (*.cal *.calset.json);;所有文件 (*)'
 COLORS = ['#2563EB', '#D97706', '#0F9F6E', '#DC2626', '#7C3AED', '#0891B2', '#BE185D', '#4D7C0F', '#92400E', '#475569']
 HEADERS = ['文件', '状态', '幅相有效/总点数', '最大复数差', '复数差 RMS', '最大幅度差 (dB)', '最大相位差 (°)', '复数差峰值位置']
-MARKER_HEADERS = ['文件', '状态', '频率 (Hz)', '点索引', '实部', '虚部', '线性幅度', '幅度 (dB)', '相位 (°)']
 
 class LoadWorker(QObject):
     done = pyqtSignal(object, object)
@@ -46,6 +45,8 @@ class MultiComparisonDialog(QDialog):
         self.results = []
         self.marker_identity = None
         self.marker_artists = []
+        self.marker_samples = []
+        self.marker_annotation = None
         root = QVBoxLayout(self)
         split = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(split, 1)
@@ -100,16 +101,6 @@ class MultiComparisonDialog(QDialog):
         self.marker_info = QLabel(''); self.marker_info.setWordWrap(True); marker_bar.addWidget(self.marker_info, 1)
         layout.addLayout(marker_bar)
         self.plot = plot_class(self); layout.addWidget(self.plot, 3)
-        self.details = QTabWidget()
-        self.marker_table = QTableWidget(0, len(MARKER_HEADERS)); self.marker_table.setHorizontalHeaderLabels(MARKER_HEADERS)
-        self.marker_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.marker_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.details.addTab(self.marker_table, 'Marker 数值')
-        self.summary = QTableWidget(0, len(HEADERS)); self.summary.setHorizontalHeaderLabels(HEADERS)
-        self.summary.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.summary.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.details.addTab(self.summary, '差异统计')
-        layout.addWidget(self.details, 1)
         actions = QHBoxLayout(); self.export_summary = QPushButton('导出比较汇总 CSV')
         self.export_points = QPushButton('导出逐点数据 CSV')
         actions.addWidget(self.export_summary); actions.addWidget(self.export_points); actions.addStretch()
@@ -245,9 +236,9 @@ class MultiComparisonDialog(QDialog):
         item = self.terms.item(self.terms.currentRow(), 0); ref_index = self.reference.currentIndex()
         self.results = []
         if not item or ref_index < 0:
-            self.summary.setRowCount(0); self.export_summary.setEnabled(False); self.export_points.setEnabled(False)
+            self.export_summary.setEnabled(False); self.export_points.setEnabled(False)
             self.info.setText(f'当前选择没有可比较的{self.category.currentText()}。')
-            self.marker_identity = None; self.marker_table.setRowCount(0)
+            self.marker_identity = None; self.marker_samples = []; self.marker_annotation = None
             self.marker_frequency.setEnabled(False); self.marker_go.setEnabled(False); self.marker_index.setEnabled(False)
             self.marker_info.setText('参考数据不可用')
             if self.plot.figure: self.plot.figure.clear(); self.plot.canvas.draw_idle()
@@ -267,15 +258,6 @@ class MultiComparisonDialog(QDialog):
             d = self.datasets[i]; current = d.traces_for(category).get(key)
             result = compare_trace(current, reference, allow_point_order=self.point_order.isChecked())
             self.results.append((d, current, reference, result))
-        self.summary.setRowCount(len(self.results))
-        for i, (d, current, reference, r) in enumerate(self.results):
-            total = len(reference.points) if reference else (len(current.points) if current else 0)
-            nvalid = sum(math.isfinite(x) for x in r.delta_phase)
-            peak = (f'{r.frequency_hz[r.peak_index]:.12g} Hz' if r.frequency_hz is not None and r.peak_index is not None else
-                    f'索引 {r.peak_index}' if r.peak_index is not None else '')
-            fmt = lambda x: '' if x is None else f'{x:.8g}'
-            vals = [d.label, r.status, f'{nvalid}/{total}', fmt(r.max_complex), fmt(r.rms_complex), fmt(r.max_db), fmt(r.max_phase), peak]
-            for col, value in enumerate(vals): self.summary.setItem(i, col, QTableWidgetItem(value))
         hint = '；功率 dB 修正量请查看实部' if category == 'error' else ''
         self.info.setText(f'{self.category.currentText()} | {item.text()} | 参考: {ref.label} | Δ = 当前 − 参考 | 幅度为复数模的 dB 值{hint}')
         self.export_summary.setEnabled(bool(self.results)); self.export_points.setEnabled(any(r.residuals for _, _, _, r in self.results))
@@ -295,7 +277,7 @@ class MultiComparisonDialog(QDialog):
             x = [hz / 1e9 for hz in tr.frequencies_hz] if use_frequency else list(range(len(tr.points)))
             y = [value_components(v)[mode] if mode < 2 else v[mode - 2] for v in tr.points]
             upper.plot(x, y, color=COLORS[i % len(COLORS)], linestyle='--' if i == ref_index else '-', linewidth=1.2,
-                       label=self.datasets[i].label + (' (reference)' if i == ref_index else ''))
+                       label=f'C{i + 1}: {self.datasets[i].label}' + (' (reference)' if i == ref_index else ''))
         for d, _, _, r in self.results:
             if not r.residuals: continue
             x = [f / 1e9 for f in r.frequency_hz] if use_frequency and r.frequency_hz is not None else list(range(len(r.residuals)))
@@ -304,7 +286,7 @@ class MultiComparisonDialog(QDialog):
             differences = (r.delta_db, r.delta_phase,
                            tuple(v.real for v in r.residuals), tuple(v.imag for v in r.residuals))[mode]
             lower.plot(x, differences, color=COLORS[self.datasets.index(d) % len(COLORS)], linewidth=1.1)
-        if traces and any(traces): upper.legend(fontsize=7, loc='best')
+        if traces and any(traces): upper.legend(fontsize=7, loc='upper left')
         lower.axhline(0, color='#94A3B8', linewidth=.8)
         quantity = ('Magnitude (dB)', 'Phase (°)', 'Real', 'Imaginary')[mode]
         upper.set_ylabel(quantity)
@@ -376,8 +358,10 @@ class MultiComparisonDialog(QDialog):
             except ValueError:
                 pass
         self.marker_artists = []
+        self.marker_annotation = None
+        self.marker_samples = []
         if not active:
-            self.marker_table.setRowCount(0); self.marker_info.setText('Marker 已关闭或参考数据不可用')
+            self.marker_info.setText('Marker 已关闭或参考数据不可用')
             if self.plot.canvas is not None: self.plot.canvas.draw_idle()
             return
 
@@ -391,30 +375,19 @@ class MultiComparisonDialog(QDialog):
             self.marker_info.setText('参考频率未确认；其他文件仅可在启用点序比较后对应')
         traces = [self.datasets[i].traces_for(category).get(key) for i in selected]
         use_frequency = all(t is None or (t.frequencies_hz is not None and len(t.frequencies_hz) == len(t.points)) for t in traces)
-        self.marker_table.setRowCount(len(selected))
         samples = []
-        for row, (dataset_index, trace) in enumerate(zip(selected, traces)):
+        for dataset_index, trace in zip(selected, traces):
             sample = marker_sample(reference, trace, index, is_reference=dataset_index == ref_index,
                                    allow_point_order=self.point_order.isChecked())
             samples.append(sample)
-            fmt = lambda value: '' if value is None or not math.isfinite(value) else f'{value:.17g}'
-            re, im, magnitude, mag_db, phase = None, None, None, None, None
-            if sample.value is not None:
-                re, im = sample.value
-                magnitude = math.hypot(re, im)
-                mag_db, phase = value_components(sample.value)
-            values = [self.datasets[dataset_index].label, sample.status, fmt(sample.frequency_hz),
-                      '' if sample.point_index is None else str(sample.point_index),
-                      fmt(re), fmt(im), fmt(magnitude), fmt(mag_db), fmt(phase)]
-            for col, value in enumerate(values):
-                self.marker_table.setItem(row, col, QTableWidgetItem(value))
+        self.marker_samples = list(zip(selected, samples))
 
         if self.plot.figure is not None and len(self.plot.figure.axes) >= 2:
             upper, lower = self.plot.figure.axes[:2]
             if not use_frequency or ref_axis is not None:
                 x_ref = ref_axis[index] / 1e9 if use_frequency else index
                 for ax in (upper, lower):
-                    self.marker_artists.append(ax.axvline(x_ref, color='#334155', linestyle=':', linewidth=1))
+                    self.marker_artists.append(ax.axvline(x_ref, color='#D97706', linestyle='--', linewidth=1.7, zorder=9))
                 mode = self.mode.currentIndex()
                 for dataset_index, sample in zip(selected, samples):
                     if sample.value is None:
@@ -422,9 +395,38 @@ class MultiComparisonDialog(QDialog):
                     x = sample.frequency_hz / 1e9 if use_frequency and sample.frequency_hz is not None else sample.point_index
                     y = value_components(sample.value)[mode] if mode < 2 else sample.value[mode - 2]
                     if x is not None and math.isfinite(y):
-                        artist, = upper.plot([x], [y], marker='o', linestyle='None', markersize=5,
-                                             color=COLORS[dataset_index % len(COLORS)], label='_nolegend_')
+                        artist, = upper.plot([x], [y], marker='D', linestyle='None', markersize=9,
+                                             color=COLORS[dataset_index % len(COLORS)],
+                                             markeredgecolor='#111827', markeredgewidth=1.2,
+                                             zorder=10, label='_nolegend_')
                         self.marker_artists.append(artist)
+                quantity = ('dB', 'deg', 'real', 'imag')[mode]
+                header = f'Marker: {ref_axis[index]:.17g} Hz' if ref_axis is not None else f'Marker: point {index} (frequency unknown)'
+                lines = [header, f'Value: {quantity}']
+                labels = {
+                    '当前文件缺少此项': 'missing trace', '频率轴未确认': 'frequency unknown',
+                    '点数不同，无法按点序对应': 'point count mismatch', '无对应频点': 'no matching frequency',
+                    '频点重复，无法唯一对应': 'ambiguous frequency', '数值非有限': 'non-finite value',
+                    '参考数据缺失或索引无效': 'reference unavailable',
+                }
+                for dataset_index, sample in self.marker_samples:
+                    prefix = f'C{dataset_index + 1}' + (' (ref)' if dataset_index == ref_index else '')
+                    if sample.value is None:
+                        lines.append(f'{prefix}: {labels.get(sample.status, sample.status)}')
+                        continue
+                    value = value_components(sample.value)[mode] if mode < 2 else sample.value[mode - 2]
+                    display = f'{value:.17g}' if math.isfinite(value) else 'undefined'
+                    if sample.status == '按点序（频率未确认）':
+                        display += ' (index only)'
+                    if sample.frequency_hz is not None and ref_axis is not None and sample.frequency_hz != ref_axis[index]:
+                        display += f' @ {sample.frequency_hz:.17g} Hz'
+                    lines.append(f'{prefix}: {display}')
+                self.marker_annotation = upper.text(
+                    .99, .98, '\n'.join(lines), transform=upper.transAxes,
+                    ha='right', va='top', fontsize=8, color='#111827', zorder=20,
+                    bbox={'boxstyle': 'round,pad=0.4', 'facecolor': 'white', 'edgecolor': '#64748B', 'alpha': .95},
+                )
+                self.marker_artists.append(self.marker_annotation)
             self.plot.canvas.draw_idle()
 
     def save_summary(self):

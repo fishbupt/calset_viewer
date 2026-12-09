@@ -1,8 +1,11 @@
 """Offscreen checks for multi-CalSet marker interaction."""
 import os
+import csv
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt6.QtWidgets import QApplication
 from calset_viewer_gui import TracePlotWidget
@@ -37,33 +40,58 @@ class MarkerGuiTests(unittest.TestCase):
 
     def test_marker_frequency_index_plot_and_category(self):
         d = self.dialog
-        self.assertEqual(d.marker_table.rowCount(), 2)
+        self.assertEqual(len(d.marker_samples), 2)
+        self.assertFalse(hasattr(d, 'marker_table'))
+        self.assertFalse(hasattr(d, 'summary'))
         d.marker_frequency.setText('1.9e9'); d.locate_marker()
         self.assertEqual(d.marker_index.value(), 1)
-        self.assertEqual(d.marker_table.item(0, 2).text(), '2000000000')
-        self.assertEqual(d.marker_table.item(0, 4).text(), '2')
-        self.assertEqual(d.marker_table.item(1, 4).text(), '5')
+        self.assertEqual(d.marker_samples[0][1].frequency_hz, 2e9)
+        self.assertEqual(d.marker_samples[0][1].value, (2., 0.))
+        self.assertEqual(d.marker_samples[1][1].value, (5., 0.))
         self.assertIn('输入偏差', d.marker_info.text())
+        self.assertEqual(d.marker_annotation.get_position(), (.99, .98))
+        self.assertIn('C1 (ref)', d.marker_annotation.get_text())
+        d.mode.setCurrentIndex(2)
+        self.assertIn('C1 (ref): 2', d.marker_annotation.get_text())
+        self.assertIn('C2: 5', d.marker_annotation.get_text())
         self.assertGreaterEqual(len(d.marker_artists), 4)
         d.plot_marker_clicked(SimpleNamespace(button=1, xdata=1.0, inaxes=d.plot.figure.axes[0]))
         self.assertEqual(d.marker_index.value(), 0)
         d.category.setCurrentIndex(1); self.app.processEvents()
         self.assertEqual(d.terms.item(0, 0).text(), 'SA(1,1)')
-        self.assertEqual(d.marker_table.item(0, 4).text(), '11')
+        self.assertEqual(d.marker_samples[0][1].value, (11., 0.))
         d.marker_enabled.setChecked(False)
-        self.assertEqual(d.marker_table.rowCount(), 0)
+        self.assertEqual(d.marker_samples, [])
         self.assertFalse(d.marker_artists)
 
     def test_no_axis_requires_explicit_index_opt_in(self):
         d = self.dialog
         d.datasets[1] = datasets_from_parsed(Path('/tmp/b.cal'), parsed('b', 4, None))[0]
         d.refresh_files()
-        self.assertEqual(d.marker_table.item(1, 1).text(), '频率轴未确认')
-        self.assertEqual(d.marker_table.item(1, 4).text(), '')
+        self.assertEqual(d.marker_samples[1][1].status, '频率轴未确认')
+        self.assertIsNone(d.marker_samples[1][1].value)
+        self.assertIn('frequency unknown', d.marker_annotation.get_text())
         d.point_order.setChecked(True)
-        self.assertEqual(d.marker_table.item(1, 1).text(), '按点序（频率未确认）')
-        self.assertEqual(d.marker_table.item(1, 4).text(), '4')
-        self.assertEqual(d.marker_table.item(1, 2).text(), '')
+        self.assertEqual(d.marker_samples[1][1].status, '按点序（频率未确认）')
+        self.assertEqual(d.marker_samples[1][1].value, (4., 0.))
+        self.assertIsNone(d.marker_samples[1][1].frequency_hz)
+        self.assertIn('(index only)', d.marker_annotation.get_text())
+
+    def test_comparison_exports_remain_available(self):
+        d = self.dialog
+        with tempfile.TemporaryDirectory() as folder:
+            target = str(Path(folder) / 'result.csv')
+            with patch('multi_compare_gui.QFileDialog.getSaveFileName', return_value=(target, 'CSV')):
+                d.save_summary()
+                with open(target, encoding='utf-8-sig', newline='') as file:
+                    rows = list(csv.reader(file))
+                self.assertEqual(len(rows), 2)
+                self.assertIn('最大复数差', rows[0])
+                d.save_points()
+                with open(target, encoding='utf-8-sig', newline='') as file:
+                    rows = list(csv.reader(file))
+                self.assertEqual(len(rows), 3)
+                self.assertIn('current_real', rows[0])
 
 
 if __name__ == '__main__':
